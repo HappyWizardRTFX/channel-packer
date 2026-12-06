@@ -1,0 +1,20 @@
+[
+  {"id":"png","label":"PNG / APNG","extensions":["png","apng"]},
+  {"id":"jpeg","label":"JPEG","extensions":["jpg","jpeg","jpe","jfif"]},
+  {"id":"tga","label":"TGA","extensions":["tga"]},
+  {"id":"tiff","label":"TIFF","extensions":["tif","tiff"]},
+  {"id":"exr","label":"EXR","extensions":["exr"]},
+  {"id":"psd","label":"PSD","extensions":["psd"]},
+  {"id":"dds","label":"DDS","extensions":["dds"]},
+  {"id":"webp","label":"WebP","extensions":["webp"]},
+  {"id":"bmp","label":"BMP","extensions":["bmp"]},
+  {"id":"dib","label":"DIB","extensions":["dib"]},
+  {"id":"gif","label":"GIF","extensions":["gif"]},
+  {"id":"ico","label":"ICO","extensions":["ico"]},
+  {"id":"hdr","label":"Radiance HDR","extensions":["hdr","rgbe"]},
+  {"id":"pnm","label":"Netpbm","extensions":["pnm","pbm","pgm","ppm","pam"]},
+  {"id":"qoi","label":"QOI","extensions":["qoi"]},
+  {"id":"farbfeld","label":"Farbfeld","extensions":["ff","farbfeld"]},
+  {"id":"svg","label":"SVG","extensions":["svg","svgz"]},
+  {"id":"system","label":"JPEG XR / AVIF / HEIF / camera RAW (Windows codec)","extensions":["jxr","wdp","hdp","avif","avifs","heic","heif","hif","dng","arw","cr2","cr3","nef","nrw","orf","raf","rw2"]}
+]

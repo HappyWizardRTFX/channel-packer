@@ -1,0 +1,43 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Channel Packer",
+  "version": "0.2.4",
+  "identifier": "com.channelpacker.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://127.0.0.1:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "Channel Packer",
+      "width": 1440,
+      "height": 900,
+      "minWidth": 1100,
+      "minHeight": 700,
+      "browserAcceleratorKeys": false,
+      "dragDropEnabled": true
+    }],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "useLocalToolsDir": true,
+    "resources": {
+      "../examples/Rock_01/Rock_01.cpk": "examples/Rock_01/Rock_01.cpk",
+      "../examples/Rock_01/T_Rock_Albedo.png": "examples/Rock_01/T_Rock_Albedo.png",
+      "../examples/Rock_01/T_Rock_Rough.tga": "examples/Rock_01/T_Rock_Rough.tga",
+      "../examples/Rock_01/T_Rock_AO.tif": "examples/Rock_01/T_Rock_AO.tif",
+      "../examples/Rock_01/T_Rock_Height.png": "examples/Rock_01/T_Rock_Height.png"
+    },
+    "icon": ["icons/icon.ico", "icons/icon.png"],
+    "windows": {
+      "nsis": { "installMode": "currentUser", "installerIcon": "icons/icon.ico" }
+    }
+  }
+}

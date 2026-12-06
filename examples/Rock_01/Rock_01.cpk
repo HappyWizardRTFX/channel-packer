@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "albedo",
+      "kind": "image",
+      "path": "T_Rock_Albedo.png",
+      "position": {
+        "x": 40,
+        "y": 30
+      },
+      "info": {
+        "width": 1024,
+        "height": 1024,
+        "bitDepth": 8,
+        "layout": "RGBA",
+        "format": "PNG"
+      }
+    },
+    {
+      "id": "rough",
+      "kind": "image",
+      "path": "T_Rock_Rough.tga",
+      "position": {
+        "x": 40,
+        "y": 210
+      },
+      "info": {
+        "width": 1024,
+        "height": 1024,
+        "bitDepth": 8,
+        "layout": "GRAY",
+        "format": "TGA"
+      }
+    },
+    {
+      "id": "ao",
+      "kind": "image",
+      "path": "T_Rock_AO.tif",
+      "position": {
+        "x": 40,
+        "y": 390
+      },
+      "info": {
+        "width": 1024,
+        "height": 1024,
+        "bitDepth": 8,
+        "layout": "GRAY",
+        "format": "TIFF"
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "id": "mra",
+      "kind": "output",
+      "name": "T_Rock_MRA",
+      "position": {
+        "x": 540,
+        "y": 150
+      },
+      "inputs": {
+        "r": {
+          "source": {
+            "nodeId": "ao",
+            "channel": "R"
+          },
+          "invert": false,
+          "fill": 0
+        },
+        "g": {
+          "source": {
+            "nodeId": "rough",
+            "channel": "R"
+          },
+          "invert": true,
+          "fill": 0
+        },
+        "b": {
+          "source": null,
+          "invert": false,
+          "fill": 0
+        },
+        "a": {
+          "source": {
+            "nodeId": "albedo",
+            "channel": "A"
+          },
+          "invert": false,
+          "fill": 1
+        }
+      },
+      "export": {
+        "format": "png",
+        "size": "source",
+        "bitDepth": 8,
+        "jpgQuality": 95,
+        "straightAlpha": true,
+        "saveDir": "Packed",
+        "alsoCopy": false,
+        "copyDir": ""
+      }
+    }
+  ],
+  "view": {
+    "x": 0,
+    "y": 0,
+    "zoom": 1
+  },
+  "library": [
+    "T_Rock_Albedo.png",
+    "T_Rock_Rough.tga",
+    "T_Rock_AO.tif",
+    "T_Rock_Height.png"
+  ]
+}

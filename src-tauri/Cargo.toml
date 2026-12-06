@@ -1,0 +1,37 @@
+[package]
+name = "channel-packer"
+version = "0.2.4"
+description = "A desktop texture channel packer"
+edition = "2021"
+default-run = "channel-packer"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-store = "2"
+anyhow = "1"
+bytemuck = "1"
+dds = { version = "0.2", default-features = false }
+dunce = "1"
+exr = "1"
+fast_image_resize = { version = "6", features = ["bytemuck"] }
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "tiff", "bmp", "gif", "webp", "ico", "hdr", "pnm", "qoi", "ff"] }
+jpeg-encoder = "0.7"
+notify = "8"
+pathdiff = "0.2"
+png = "0.18"
+psd = "0.3"
+rayon = "1"
+resvg = "0.47"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+tiff = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Graphics_Imaging", "Win32_Storage_FileSystem", "Win32_System_Com"] }
