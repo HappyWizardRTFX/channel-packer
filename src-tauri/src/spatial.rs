@@ -32,12 +32,81 @@ fn axis(uv: f32, count: u32, repeat: bool) -> (usize, usize, f32) {
     (index(low as i64), index(low as i64 + 1), point - low)
 }
 
+// Keep the same fractional weight on every texel, including both sides of
+// the seam. Reconstructing UVs per pixel loses precision on odd-sized grids.
+fn shifted_axis(pixel: u32, count: u32, offset: f32) -> (usize, usize, f32) {
+    let shift = -offset * count as f32;
+    let low = shift.floor();
+    let first = (pixel as i64 + low as i64).rem_euclid(i64::from(count)) as usize;
+    (first, (first + 1) % count as usize, shift - low)
+}
+
 fn mix(a: f32, b: f32, weight: f32) -> f32 {
     if weight == 0.0 || a == b {
         a
     } else {
         a * (1.0 - weight) + b * weight
     }
+}
+
+fn bilinear(
+    plane: &Plane,
+    width: u32,
+    (x0, x1, dx): (usize, usize, f32),
+    (y0, y1, dy): (usize, usize, f32),
+) -> f32 {
+    let pixel = |x, y| plane.value(y * width as usize + x);
+    mix(
+        mix(pixel(x0, y0), pixel(x1, y0), dx),
+        mix(pixel(x0, y1), pixel(x1, y1), dx),
+        dy,
+    )
+}
+
+// A step across the destination tile is seamless without correction if it
+// spans whole source periods. Otherwise crossfade only the outer 1/16.
+fn edge_weight(position: f32, step: [f32; 2]) -> f32 {
+    if position.abs() <= 0.4375 || step.iter().all(|v| (v - v.round()).abs() < 1e-5) {
+        return 0.0;
+    }
+    let t = (position.abs() - 0.4375) * 16.0;
+    0.5 * t * t * (3.0 - 2.0 * t)
+}
+
+fn seamless_sample(
+    plane: &Plane,
+    (width, height): Extent,
+    [x, y]: [f32; 2],
+    [u, v]: [f32; 2],
+    [cosine, sine]: [f32; 2],
+    scale: f32,
+) -> f32 {
+    let aspect = width as f32 / height as f32;
+    let dx = [cosine / scale, -sine * aspect / scale];
+    let dy = [sine / aspect / scale, cosine / scale];
+    let wx = edge_weight(x, dx);
+    let wy = edge_weight(y, dy);
+    let sample = |u, v| bilinear(plane, width, axis(u, width, true), axis(v, height, true));
+    let row = |u, v| {
+        let value = sample(u, v);
+        if wx == 0.0 {
+            return value;
+        }
+        mix(
+            value,
+            sample(u - x.signum() * dx[0], v - x.signum() * dx[1]),
+            wx,
+        )
+    };
+    let value = row(u, v);
+    if wy == 0.0 {
+        return value;
+    }
+    mix(
+        value,
+        row(u - y.signum() * dy[0], v - y.signum() * dy[1]),
+        wy,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +120,7 @@ pub enum Warp {
         rotation: [f32; 2],
         offset: [f32; 2],
         clamp: bool,
+        seamless: bool,
     },
 }
 
@@ -72,11 +142,16 @@ impl From<UvSettings> for Warp {
                         [cosine, sine]
                     }
                 };
+                let periodic =
+                    !settings.clamp && settings.percent == 100.0 && rotation == [1.0, 0.0];
+                let offset = [settings.offset_x, settings.offset_y]
+                    .map(|value| if periodic { value % 100.0 } else { value } / 100.0);
                 Self::Transform {
                     scale: settings.percent / 100.0,
                     rotation,
-                    offset: [settings.offset_x / 100.0, settings.offset_y / 100.0],
+                    offset,
                     clamp: settings.clamp,
+                    seamless: !settings.clamp && settings.seamless,
                 }
             }
         }
@@ -113,10 +188,22 @@ impl Warp {
                 rotation,
                 offset,
                 clamp,
+                seamless,
             } => {
                 let unrotated = rotation == [1.0, 0.0];
-                if unrotated && offset == [0.0, 0.0] && scale == 1.0 {
-                    return plane.value(pixel);
+                if unrotated && scale == 1.0 {
+                    if offset == [0.0, 0.0] {
+                        return plane.value(pixel);
+                    }
+                    if !clamp {
+                        let (width, height) = extent;
+                        return bilinear(
+                            plane,
+                            width,
+                            shifted_axis((pixel % width as usize) as u32, width, offset[0]),
+                            shifted_axis((pixel / width as usize) as u32, height, offset[1]),
+                        );
+                    }
                 }
                 // Rotate in pixel space so a turn keeps its shape on a rectangular canvas.
                 let [mut x, mut y] = [center[0] - offset[0], center[1] - offset[1]];
@@ -132,19 +219,20 @@ impl Warp {
                 if clamp && uv.iter().any(|point| !(0.0..=1.0).contains(point)) {
                     return 0.0;
                 }
+                if seamless && (center[0].abs() > 0.4375 || center[1].abs() > 0.4375) {
+                    return seamless_sample(plane, extent, center, uv, rotation, scale);
+                }
                 (uv, [!clamp, !clamp])
             }
         };
         if let Plane::Constant(value) = plane {
             return *value;
         }
-        let (x0, x1, x_weight) = axis(uv[0], extent.0, repeat[0]);
-        let (y0, y1, y_weight) = axis(uv[1], extent.1, repeat[1]);
-        let pixel = |x, y| plane.value(y * extent.0 as usize + x);
-        mix(
-            mix(pixel(x0, y0), pixel(x1, y0), x_weight),
-            mix(pixel(x0, y1), pixel(x1, y1), x_weight),
-            y_weight,
+        bilinear(
+            plane,
+            extent.0,
+            axis(uv[0], extent.0, repeat[0]),
+            axis(uv[1], extent.1, repeat[1]),
         )
     }
 }
@@ -165,8 +253,8 @@ impl From<ShapeSettings> for Mask {
     fn from(settings: ShapeSettings) -> Self {
         let outer = settings.size / 100.0;
         let mut scale = [settings.size_x / 100.0, settings.size_y / 100.0];
-        let line_axis = (settings.form == ShapeForm::Line)
-            .then_some(if settings.vertical { 0 } else { 1 });
+        let line_axis =
+            (settings.form == ShapeForm::Line).then_some(if settings.vertical { 0 } else { 1 });
         if let Some(axis) = line_axis {
             scale[axis] *= settings.thickness / 100.0;
         }

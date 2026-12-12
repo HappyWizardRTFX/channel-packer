@@ -130,7 +130,11 @@ pub enum UvSettings {
 #[serde(rename_all = "camelCase")]
 pub struct Transform {
     pub percent: f32,
+    #[serde(default)]
     pub clamp: bool,
+    // Files saved before 0.3.0 keep their exact repeat or clamp behavior.
+    #[serde(default)]
+    pub seamless: bool,
     #[serde(default)]
     pub rotation: f32,
     #[serde(default)]
@@ -143,7 +147,8 @@ impl Default for Transform {
     fn default() -> Self {
         Self {
             percent: 100.0,
-            clamp: true,
+            clamp: false,
+            seamless: true,
             rotation: 0.0,
             offset_x: 0.0,
             offset_y: 0.0,
@@ -243,6 +248,18 @@ pub enum Node {
         #[serde(default, rename = "invertAlpha")]
         invert_alpha: bool,
     },
+    Split {
+        id: String,
+        position: Position,
+        inputs: TextureInputs,
+        channels: Vec<Socket>,
+    },
+    Combine {
+        id: String,
+        position: Position,
+        inputs: OutputInputs,
+        channels: Vec<Socket>,
+    },
     #[serde(alias = "circle")]
     Shape {
         id: String,
@@ -260,20 +277,44 @@ impl Node {
             | Self::Uv { id, .. }
             | Self::Posterize { id, .. }
             | Self::OneMinus { id, .. }
+            | Self::Split { id, .. }
+            | Self::Combine { id, .. }
             | Self::Shape { id, .. } => id,
         }
     }
 
     pub fn inputs(&self) -> impl Iterator<Item = &Input> {
         let inputs = match self {
-            Self::Image { .. } | Self::Shape { .. } => [None, None, None],
-            Self::Math { inputs, .. } => [Some(&inputs.a), Some(&inputs.b), inputs.alpha.as_ref()],
-            Self::Uv { inputs, .. } | Self::Posterize { inputs, .. } | Self::OneMinus { inputs, .. } => {
-                [Some(&inputs.texture), None, None]
-            }
+            Self::Image { .. } | Self::Shape { .. } => [None; 4],
+            Self::Math { inputs, .. } => [
+                Some(&inputs.a),
+                Some(&inputs.b),
+                inputs.alpha.as_ref(),
+                None,
+            ],
+            Self::Combine { inputs, .. } => inputs.channels().map(Some),
+            Self::Uv { inputs, .. }
+            | Self::Posterize { inputs, .. }
+            | Self::OneMinus { inputs, .. }
+            | Self::Split { inputs, .. } => [Some(&inputs.texture), None, None, None],
         };
         inputs.into_iter().flatten()
     }
+}
+
+fn validate_channels(channels: &[Socket]) -> Result<[bool; 4]> {
+    if !(1..=4).contains(&channels.len()) {
+        bail!("Choose between one and four channels");
+    }
+    let mut enabled = [false; 4];
+    for channel in channels {
+        let index = channel.channel().context("Expected R, G, B or A")?;
+        if enabled[index] {
+            bail!("A channel may only be selected once");
+        }
+        enabled[index] = true;
+    }
+    Ok(enabled)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -452,8 +493,40 @@ impl Project {
                     inputs.validate()?;
                     position
                 }
-                Node::OneMinus { inputs, position, .. } => {
+                Node::OneMinus {
+                    inputs, position, ..
+                } => {
                     inputs.validate()?;
+                    position
+                }
+                Node::Split {
+                    inputs,
+                    channels,
+                    position,
+                    ..
+                } => {
+                    validate_channels(channels)?;
+                    inputs.validate()?;
+                    position
+                }
+                Node::Combine {
+                    inputs,
+                    channels,
+                    position,
+                    ..
+                } => {
+                    let enabled = validate_channels(channels)?;
+                    for (index, input) in inputs.channels().iter().enumerate() {
+                        if !(0.0..=1.0).contains(&input.fill) {
+                            bail!("Combine fill must be between 0 and 1");
+                        }
+                        let default = if index == 3 { 1.0 } else { 0.0 };
+                        if !enabled[index]
+                            && (input.source.is_some() || input.invert || input.fill != default)
+                        {
+                            bail!("Hidden Combine channels must use their default fill");
+                        }
+                    }
                     position
                 }
                 Node::Shape {
@@ -471,13 +544,27 @@ impl Project {
             let index = *sources
                 .get(source.node_id.as_str())
                 .with_context(|| format!("Unknown source node: {}", source.node_id))?;
-            let texture_input = matches!(target, Some(Node::Uv { .. } | Node::Posterize { .. } | Node::OneMinus { .. }));
-            let valid = match self.nodes[index] {
-                Node::Image { .. } | Node::Uv { .. } | Node::Posterize { .. } | Node::OneMinus { .. } => {
+            let texture_input = matches!(
+                target,
+                Some(
+                    Node::Uv { .. }
+                        | Node::Posterize { .. }
+                        | Node::OneMinus { .. }
+                        | Node::Split { .. }
+                )
+            );
+            let valid = match &self.nodes[index] {
+                Node::Split { channels, .. } => channels.contains(&source.channel),
+                Node::Image { .. }
+                | Node::Uv { .. }
+                | Node::Posterize { .. }
+                | Node::OneMinus { .. }
+                | Node::Combine { .. } => {
                     source.channel.channel().is_some()
                         || (texture_input && source.channel == Socket::RGBA)
-                        || (source.channel == Socket::RGB && matches!(self.nodes[index], Node::Image { .. })
-                            && matches!(target, Some(Node::OneMinus { .. })))
+                        || (texture_input
+                            && source.channel == Socket::RGB
+                            && matches!(self.nodes[index], Node::Image { .. }))
                 }
                 Node::Math { .. } | Node::Shape { .. } => source.channel == Socket::Value,
             };

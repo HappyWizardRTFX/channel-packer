@@ -17,6 +17,7 @@ export interface Settings {
   lastProjectDir: string;
   lastImportDir: string;
   lastSaveDir: string;
+  defaultSaveDir: string;
   lastCopyDir: string;
   skipOverwrite: boolean;
   graphKeys: GraphKeys;
@@ -24,13 +25,17 @@ export interface Settings {
 
 export const defaultSettings: Settings = {
   library: panels.library.reset, inspector: panels.inspector.reset, preview: panels.preview.reset,
-  lastProjectDir: '', lastImportDir: '', lastSaveDir: '', lastCopyDir: '', skipOverwrite: false,
+  lastProjectDir: '', lastImportDir: '', lastSaveDir: '', defaultSaveDir: '', lastCopyDir: '', skipOverwrite: false,
   graphKeys: defaultGraphKeys,
 };
 
 const nativeStore = new LazyStore('settings.json', { autoSave: false });
 let changes: Partial<Settings> = {};
 let saveQueue = Promise.resolve();
+
+export function isSaveFolder(value: unknown): value is string {
+  return typeof value === 'string' && /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/i.test(value);
+}
 
 export async function readSettings(): Promise<Settings> {
   let saved: Partial<Settings> = {};
@@ -41,6 +46,7 @@ export async function readSettings(): Promise<Settings> {
     result[key] = Number.isFinite(result[key]) ? Math.min(max, Math.max(min, result[key])) : reset;
   }
   result.graphKeys = normalizeGraphKeys(result.graphKeys);
+  if (!isSaveFolder(result.defaultSaveDir)) result.defaultSaveDir = '';
   return result;
 }
 

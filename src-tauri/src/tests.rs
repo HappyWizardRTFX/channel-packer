@@ -240,7 +240,7 @@ fn pasted_texture_survives_reopen_and_exports_from_a_portable_copy() {
     let original = load(&saved).unwrap();
     let expected = [255,0,255,0, 0,255,0,128];
     let export_pixels = |project: &Project| {
-        let reports = export::run(&assets::ImageCache::default(), project, &["output".into()], &[], false).unwrap();
+        let reports = export::run(&assets::ImageCache::default(), project, &["output".into()], &[]).unwrap();
         assert!(reports[0].error.is_none(), "{:?}", reports[0].error);
         image::open(&reports[0].path).unwrap().to_rgba8().into_raw()
     };
@@ -352,7 +352,7 @@ fn posterized_alpha_round_trips_as_six_exact_png_tones() {
     let loaded = crate::project::load(&path).unwrap();
     assert!(matches!(loaded.nodes[0], Node::Posterize { levels: 6, .. }));
     let ids = [loaded.outputs[0].id.clone()];
-    let reports = export::run(&ImageCache::default(), &loaded, &ids, &[], false).unwrap();
+    let reports = export::run(&ImageCache::default(), &loaded, &ids, &[]).unwrap();
     assert!(reports[0].error.is_none(), "{:?}", reports[0].error);
     let png = image::open(folder.path().join("Packed.png"))
         .unwrap()
@@ -366,6 +366,224 @@ fn posterized_alpha_round_trips_as_six_exact_png_tones() {
         counts[band] += 1;
     }
     assert_eq!(counts, [43, 42, 43, 42, 43, 43]);
+}
+
+fn split_node(from: &str, channels: Vec<Socket>) -> Node {
+    Node::Split {
+        id: "split".into(),
+        position: pos(),
+        inputs: TextureInputs {
+            texture: wire(from, Socket::RGBA),
+        },
+        channels,
+    }
+}
+
+fn combine_node(channels: Vec<Socket>, inputs: OutputInputs) -> Node {
+    Node::Combine {
+        id: "combine".into(),
+        position: pos(),
+        channels,
+        inputs,
+    }
+}
+
+fn rgba_from(id: &str) -> OutputInputs {
+    OutputInputs {
+        r: wire(id, Socket::R),
+        g: wire(id, Socket::G),
+        b: wire(id, Socket::B),
+        a: wire(id, Socket::A),
+    }
+}
+
+#[test]
+fn split_combine_and_offset_survive_project_save_and_export_exact_png_pixels() {
+    use crate::{assets::ImageCache, export};
+
+    let folder = tempfile::tempdir().unwrap();
+    let source_path = folder.path().join("channels.png");
+    let input = image::RgbaImage::from_fn(8, 4, |x, y| {
+        let value = (x + 8 * y) as u8;
+        image::Rgba([value * 3, 80, 90, 255 - value * 7])
+    });
+    input.save(&source_path).unwrap();
+    let mut output = output();
+    output.inputs = rgba_from("shift");
+    output.export.save_dir = folder.path().join("exports").to_string_lossy().into_owned();
+    let mut inverted = wire("split", Socket::A);
+    inverted.invert = true;
+    let combine = combine_node(
+        vec![Socket::G, Socket::A],
+        OutputInputs {
+            r: fill(0.0),
+            g: inverted,
+            b: fill(0.0),
+            a: wire("split", Socket::R),
+        },
+    );
+    let shift = uv_node(
+        "shift",
+        "combine",
+        Socket::RGBA,
+        UvSettings::Transform(Transform {
+            offset_x: 12.5,
+            offset_y: -25.0,
+            ..Transform::default()
+        }),
+    );
+    let graph = project(
+        vec![
+            shift,
+            combine,
+            split_node("source", vec![Socket::R, Socket::A]),
+            Node::Image {
+                id: "source".into(),
+                path: source_path.to_string_lossy().into_owned(),
+                position: pos(),
+                info: info(8, 4, Layout::RGBA),
+            },
+        ],
+        output,
+    );
+    let path = folder.path().join("channels.cpk");
+    crate::project::save(&path, graph, true).unwrap();
+    let loaded = crate::project::load(&path).unwrap();
+    let ids = [loaded.outputs[0].id.clone()];
+    let reports = export::run(&ImageCache::default(), &loaded, &ids, &[]).unwrap();
+    assert!(reports[0].error.is_none(), "{:?}", reports[0].error);
+    let result = image::open(folder.path().join("exports/Packed.png"))
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(result.dimensions(), (8, 4));
+    for (x, y, pixel) in result.enumerate_pixels() {
+        let original = input.get_pixel((x + 7) % 8, (y + 1) % 4);
+        assert_eq!(
+            pixel.0,
+            [0, 255 - original[3], 0, original[0]],
+            "at ({x}, {y})"
+        );
+    }
+}
+
+#[test]
+fn channel_masks_reject_hidden_connections_duplicate_channels_and_alpha_cycles() {
+    for channels in [
+        vec![],
+        vec![Socket::R, Socket::R],
+        vec![Socket::Value],
+        vec![Socket::RGBA],
+    ] {
+        let invalid = project(
+            vec![image("source", 1, 1), split_node("source", channels)],
+            output(),
+        );
+        assert!(invalid.ordered_nodes().is_err());
+    }
+    let mut target = output();
+    target.inputs.g = wire("split", Socket::G);
+    let mut graph = project(
+        vec![image("source", 1, 1), split_node("source", vec![Socket::R])],
+        target,
+    );
+    assert!(graph.ordered_nodes().is_err());
+    graph.outputs[0].inputs.g = wire("split", Socket::R);
+    let inputs = OutputInputs {
+        r: fill(0.0),
+        g: fill(0.0),
+        b: fill(0.0),
+        a: wire("split", Socket::R),
+    };
+    graph
+        .nodes
+        .push(combine_node(vec![Socket::G], inputs.clone()));
+    assert!(graph.ordered_nodes().is_err());
+    graph.nodes[2] = combine_node(vec![Socket::A], inputs);
+    assert!(graph.ordered_nodes().is_ok());
+    graph.nodes[1] = split_node("combine", vec![Socket::R]);
+    assert!(graph.ordered_nodes().is_err());
+}
+
+#[test]
+fn unused_combine_lanes_do_not_require_files_or_change_output_size() {
+    let mut target = output();
+    target.inputs.a = wire("split", Socket::G);
+    let graph = project(
+        vec![
+            split_node("uv", vec![Socket::G]),
+            uv_node(
+                "uv",
+                "combine",
+                Socket::RGBA,
+                UvSettings::Transform(Transform::default()),
+            ),
+            combine_node(
+                vec![Socket::R, Socket::G, Socket::A],
+                OutputInputs {
+                    r: wire("missing", Socket::B),
+                    g: wire("source", Socket::A),
+                    b: fill(0.0),
+                    a: wire("missing", Socket::A),
+                },
+            ),
+            image("missing", 4096, 4096),
+            image("source", 3, 2),
+        ],
+        target,
+    );
+    let ordered = graph.ordered_nodes().unwrap();
+    assert_eq!(
+        pack::source_paths(&ordered, &graph.outputs[0]),
+        vec!["source"]
+    );
+    let packed = pack::pack(&graph, &graph.outputs[0], |path| {
+        assert_eq!(path, "source");
+        Ok(Arc::new(ImageData {
+            info: info(3, 2, Layout::RGBA),
+            planes: [0.0, 1.0, 0.0, 1.5].map(Plane::Constant),
+        }))
+    })
+    .unwrap();
+    assert_eq!(packed.extent, (3, 2));
+    assert_eq!(packed.pixels[5][3], 1.5);
+}
+
+#[test]
+fn rgb_bundle_makes_opaque_alpha_through_split_and_transform_including_clip() {
+    let mut target = output();
+    target.inputs.a = wire("split", Socket::A);
+    let mut graph = project(
+        vec![
+            split_node("shift", vec![Socket::A]),
+            uv_node(
+                "shift",
+                "source",
+                Socket::RGB,
+                UvSettings::Transform(Transform {
+                    offset_x: 50.0,
+                    ..Transform::default()
+                }),
+            ),
+            image("source", 4, 1),
+        ],
+        target,
+    );
+    let alpha = |graph: &Project| {
+        pack_test_image(graph, (4, 1), [0.4, 0.3, 0.2, 0.1].map(Plane::Constant))
+            .pixels
+            .into_iter()
+            .map(|pixel| pixel[3])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(alpha(&graph), [1.0; 4]);
+    if let Node::Uv {
+        settings: UvSettings::Transform(edit),
+        ..
+    } = &mut graph.nodes[1]
+    {
+        edit.clamp = true;
+    }
+    assert_eq!(alpha(&graph), [0.0, 0.0, 1.0, 1.0]);
 }
 
 #[test]
@@ -396,6 +614,10 @@ fn legacy_scale_loads_as_transform_and_saves_the_same_result() {
         panic!("legacy UV Scale should load as Transform");
     };
     assert_eq!(id, "old-scale");
+    assert!(
+        !settings.seamless,
+        "legacy repeat must keep the original sampling"
+    );
     assert_eq!(
         inputs.texture.source.as_ref().unwrap().channel,
         Socket::RGBA
@@ -469,16 +691,184 @@ fn transform_rotates_in_pixel_space_then_offsets_and_applies_addressing() {
     }
     let clipped = render(Transform {
         offset_x: 100.0,
+        clamp: true,
         ..Transform::default()
     });
     assert!(clipped.iter().all(|sample| sample[3] == 0.0));
     let tiled = render(Transform {
         offset_x: 100.0,
-        clamp: false,
         ..Transform::default()
     });
     for (sample, expected) in tiled.iter().zip(source) {
-        assert!((sample[3] - expected).abs() < 1e-5);
+        assert_eq!(sample[3], expected);
+    }
+}
+
+#[test]
+fn repeat_interpolates_across_both_seams_and_wraps_signed_offsets_exactly() {
+    let source = Plane::samples(vec![0.0, 0.25, 0.5, 1.0]);
+    let sample = |x, y, index| {
+        let warp = crate::spatial::Warp::from(UvSettings::Transform(Transform {
+            offset_x: x,
+            offset_y: y,
+            ..Transform::default()
+        }));
+        warp.sample(&source, index, (2, 2))
+    };
+    assert_eq!(sample(25.0, 0.0, 0), 0.125);
+    assert_eq!(sample(0.0, 25.0, 0), 0.25);
+    assert_eq!(sample(-25.0, 0.0, 3), 0.75);
+    for index in 0..4 {
+        assert_eq!(sample(25.0, -25.0, index), 0.4375);
+        assert_eq!(sample(-975.0, 875.0, index), 0.4375);
+        assert_eq!(sample(1000.0, -700.0, index), source.value(index));
+    }
+}
+
+#[test]
+fn fractional_repeat_matches_periodic_sampling_on_odd_sized_and_single_axis_textures() {
+    for (width, height) in [(7, 5), (1, 9), (13, 1), (1, 1), (63, 23)] {
+        let count = width * height;
+        let plane = Plane::samples((0..count).map(|p| (p % 13) as f32 * 0.125 - 0.25).collect());
+        for (x, y) in [
+            (0.01, -0.02),
+            (-3.75, 4.0),
+            (999.0, -997.0),
+            (-100.0, 100.0),
+        ] {
+            let warp = crate::spatial::Warp::from(UvSettings::Transform(Transform {
+                offset_x: x,
+                offset_y: y,
+                ..Transform::default()
+            }));
+            for i in 0..count {
+                let sx = (i % width) as f64 - x as f64 * width as f64 / 100.0;
+                let sy = (i / width) as f64 - y as f64 * height as f64 / 100.0;
+                let (dx, dy) = (sx - sx.floor(), sy - sy.floor());
+                let mut expected = 0.0;
+                for (u, fx) in [(0, 1.0 - dx), (1, dx)] {
+                    for (v, fy) in [(0, 1.0 - dy), (1, dy)] {
+                        let col = (sx.floor() as i32 + u).rem_euclid(width as i32) as u32;
+                        let row = (sy.floor() as i32 + v).rem_euclid(height as i32) as u32;
+                        expected += plane.value((row * width + col) as usize) as f64 * fx * fy;
+                    }
+                }
+                let actual = warp.sample(&plane, i as usize, (width, height));
+                assert!(
+                    (actual as f64 - expected).abs() < 5e-6,
+                    "sample {i} at {x}%, {y}%"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn seamless_transform_joins_partial_tiles_and_leaves_whole_periods_and_interiors_unchanged() {
+    let size = 128;
+    let extent = (size as u32, size as u32);
+    let cycle = |x: usize| ((x as f32 + 0.5) * std::f32::consts::TAU / size as f32).sin();
+    let plane = Plane::samples(
+        (0..size * size)
+            .map(|p| 0.5 + 0.30 * cycle(p % size) + 0.18 * cycle(p / size))
+            .collect(),
+    );
+    let jump = |pixels: &[f32]| {
+        (0..size)
+            .flat_map(|i| {
+                [
+                    (pixels[i * size] - pixels[i * size + size - 1]).abs(),
+                    (pixels[i] - pixels[i + size * (size - 1)]).abs(),
+                ]
+            })
+            .fold(0.0, f32::max)
+    };
+    for (percent, rotation, aligned) in [
+        (100.0, 0.0, true),
+        (50.0, 90.0, true),
+        (80.0, 0.0, false),
+        (100.0, 30.0, false),
+    ] {
+        let render = |seamless| {
+            let warp = crate::spatial::Warp::from(UvSettings::Transform(Transform {
+                percent,
+                rotation,
+                seamless,
+                offset_x: 7.0,
+                offset_y: -3.0,
+                ..Transform::default()
+            }));
+            (0..size * size)
+                .map(|index| warp.sample(&plane, index, extent))
+                .collect::<Vec<_>>()
+        };
+        let raw = render(false);
+        let corrected = render(Transform::default().seamless);
+        if aligned {
+            assert_eq!(raw, corrected);
+        } else {
+            assert!(jump(&raw) > 0.15);
+            assert!(jump(&corrected) < 0.06, "seam jump {}", jump(&corrected));
+            for y in 8..size - 8 {
+                let range = y * size + 8..(y + 1) * size - 8;
+                assert_eq!(raw[range.clone()], corrected[range]);
+            }
+        }
+    }
+}
+
+#[test]
+fn repeat_resizes_across_edges_before_offsets_and_pointwise_channel_operations() {
+    let mut target = output();
+    target.export.size = Size::Fixed(256);
+    target.inputs.r = wire("shift", Socket::R);
+    let graph = project(
+        vec![
+            uv_node(
+                "shift",
+                "combine",
+                Socket::RGBA,
+                UvSettings::Transform(Transform {
+                    offset_x: 12.5,
+                    offset_y: -25.0,
+                    ..Transform::default()
+                }),
+            ),
+            combine_node(
+                vec![Socket::R],
+                OutputInputs {
+                    r: wire("split", Socket::A),
+                    g: fill(0.0),
+                    b: fill(0.0),
+                    a: fill(1.0),
+                },
+            ),
+            split_node("source", vec![Socket::A]),
+            image("source", 2, 2),
+        ],
+        target,
+    );
+    let packed = pack_test_image(
+        &graph,
+        (2, 2),
+        [
+            Plane::Constant(0.0),
+            Plane::Constant(0.0),
+            Plane::Constant(0.0),
+            Plane::samples(vec![1.0, 0.0, 0.0, 1.0]),
+        ],
+    );
+    // Both sides of a texel on this repeating checker must be symmetrical.
+    let shifted = |x: usize, y: usize| packed.pixels[((y + 192) % 256) * 256 + (x + 32) % 256][0];
+    for i in 0..128 {
+        assert!(
+            (shifted(i, 63) - shifted(127 - i, 63)).abs() < 1e-5,
+            "x = {i}"
+        );
+        assert!(
+            (shifted(63, i) - shifted(63, 127 - i)).abs() < 1e-5,
+            "y = {i}"
+        );
     }
 }
 
@@ -1018,7 +1408,7 @@ fn saved_spatial_graph_exports_a_scaled_ring_and_circle_to_png() {
     let loaded = crate::project::load(&project_path).unwrap();
     let ids = [loaded.outputs[0].id.clone()];
     let cache = ImageCache::default();
-    let reports = export::run(&cache, &loaded, &ids, &[], false).unwrap();
+    let reports = export::run(&cache, &loaded, &ids, &[]).unwrap();
     assert!(reports[0].error.is_none(), "{:?}", reports[0].error);
     let png = image::open(folder.path().join("Packed.png"))
         .unwrap()
@@ -1321,6 +1711,43 @@ fn math_nodes_keep_signed_and_hdr_intermediates_and_detect_cycles() {
 }
 
 #[test]
+fn export_detects_source_replacements_and_only_writes_approved_existing_files() {
+    use crate::{assets::ImageCache, export};
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path();
+    let destination = folder.join("Packed.png");
+    let mut target = output();
+    target.export.save_dir = folder.to_string_lossy().into_owned();
+    target.export.size = Size::Fixed(256);
+    let mut doc = project(vec![], target);
+    let ids = ["output".to_owned()];
+    let plan = export::plan(&doc, &ids).unwrap();
+    assert!(plan.existing.is_empty());
+    std::fs::write(&destination, b"arrived during export").unwrap();
+    let cache = ImageCache::default();
+    let refused = export::run(&cache, &doc, &ids, &plan.existing).unwrap();
+    assert!(refused[0].error.is_some());
+    assert_eq!(
+        std::fs::read(&destination).unwrap(),
+        b"arrived during export"
+    );
+    assert!(!export::plan(&doc, &ids).unwrap().overwrites_source);
+    doc.library.push(destination.to_string_lossy().into_owned());
+    assert!(export::plan(&doc, &ids).unwrap().overwrites_source);
+    doc.nodes.push(Node::Image {
+        id: "original".into(),
+        path: doc.library.pop().unwrap(),
+        position: pos(),
+        info: info(256, 256, Layout::RGBA),
+    });
+    let plan = export::plan(&doc, &ids).unwrap();
+    assert!(plan.overwrites_source);
+    let approved = export::run(&cache, &doc, &ids, &plan.existing).unwrap();
+    assert!(approved[0].error.is_none());
+    assert_eq!(image::image_dimensions(destination).unwrap(), (256, 256));
+}
+
+#[test]
 fn demo_project_exports_ellipse_and_identical_copy() {
     use crate::{assets::ImageCache, export};
     let project_path =
@@ -1337,7 +1764,7 @@ fn demo_project_exports_ellipse_and_identical_copy() {
     assert!(export::plan(&demo, &ids).unwrap().existing.is_empty());
 
     let cache = ImageCache::default();
-    let reports = export::run(&cache, &demo, &ids, &[], false).unwrap();
+    let reports = export::run(&cache, &demo, &ids, &[]).unwrap();
     assert_eq!(reports.len(), 2);
     assert!(reports.iter().all(|report| report.error.is_none()));
     let file = primary.join("T_Rock_MRA.png");
@@ -1358,10 +1785,10 @@ fn demo_project_exports_ellipse_and_identical_copy() {
 
     let existing = export::plan(&demo, &ids).unwrap().existing;
     assert_eq!(existing.len(), 2);
-    let refused = export::run(&cache, &demo, &ids, &[], false).unwrap();
+    let refused = export::run(&cache, &demo, &ids, &[]).unwrap();
     assert!(refused[0].error.is_some());
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
-    assert!(export::run(&cache, &demo, &ids, &existing, false)
+    assert!(export::run(&cache, &demo, &ids, &existing)
         .unwrap()
         .iter()
         .all(|report| report.error.is_none()));
@@ -1552,7 +1979,7 @@ fn dds_folder_import_proxy_and_png_roundtrip_keep_bc3_alpha() {
         info: image.info.clone(),
     };
     let project = project(vec![source], output);
-    let reports = export::run(&cache, &project, &[id], &[], false).unwrap();
+    let reports = export::run(&cache, &project, &[id], &[]).unwrap();
     assert!(reports[0].error.is_none(), "{:?}", reports[0].error);
     let result = image_io::decode(&root.path().join("Packed.png")).unwrap();
     assert_eq!(result.extent(), (5, 3));

@@ -437,16 +437,48 @@ pub fn decode(path: &Path) -> Result<ImageData> {
     decode(path).with_context(|| format!("Cannot decode {}", path.display()))
 }
 
-pub fn resize(plane: &Plane, from: Extent, to: Extent) -> Result<Plane> {
+pub fn resize(plane: &Plane, from: Extent, to: Extent, repeat: [bool; 2]) -> Result<Plane> {
     if from == to {
         return Ok(plane.clone());
     }
     let Plane::Samples(samples) = plane else {
         return Ok(plane.clone());
     };
-    let src = TypedImageRef::<F32>::new(from.0, from.1, bytemuck::cast_slice(samples))?;
+    // Let the Lanczos3 kernel read the opposite edge when resizing a tile.
+    // Its support grows with the reduction ratio. Crop back to the original
+    // texel centers so the texture keeps precisely the same period.
+    let padding = |source: u32, target: u32, wraps: bool| {
+        if wraps && source > 1 && source != target {
+            (3 * source).div_ceil(target).max(3)
+        } else {
+            0
+        }
+    };
+    let padx = padding(from.0, to.0, repeat[0]);
+    let pady = padding(from.1, to.1, repeat[1]);
+    let (width, height) = (from.0 + 2 * padx, from.1 + 2 * pady);
+    let mut wrapped = Vec::new();
+    let source = if padx == 0 && pady == 0 {
+        samples.as_ref()
+    } else {
+        wrapped
+            .try_reserve_exact(width as usize * height as usize)
+            .context("Not enough memory to resize the repeating texture")?;
+        let w = from.0 as usize;
+        let pad = padx as usize;
+        for y in 0..height {
+            let start = ((y + from.1 - pady % from.1) % from.1) as usize * w;
+            let row = &samples[start..start + w];
+            wrapped.extend((0..pad).map(|x| row[(x + w - pad % w) % w]));
+            wrapped.extend_from_slice(row);
+            wrapped.extend((0..pad).map(|x| row[x % w]));
+        }
+        wrapped.as_slice()
+    };
+    let src = TypedImageRef::<F32>::new(width, height, bytemuck::cast_slice(source))?;
     let mut dst = TypedImage::<F32>::new(to.0, to.1);
     let options = ResizeOptions::new()
+        .crop(padx.into(), pady.into(), from.0.into(), from.1.into())
         .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
         .use_alpha(false);
     Resizer::new().resize_typed(&src, &mut dst, &options)?;
@@ -479,7 +511,7 @@ pub fn proxy(image: &ImageData, limit: u32, preserve_range: bool) -> Result<Prox
     let planes: Vec<_> = image
         .planes
         .iter()
-        .map(|plane| resize(plane, image.extent(), extent))
+        .map(|plane| resize(plane, image.extent(), extent, [false; 2]))
         .collect::<Result<_>>()?;
     let length = count(extent)?;
     let range = std::array::from_fn(|c| {

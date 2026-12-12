@@ -5,6 +5,8 @@ import type { NodeAction } from '../state/nodeCatalog';
 const symbols: Record<NodeAction, ReactNode> = {
   image: <><rect x="2" y="3" width="12" height="10" rx="1.5" /><path d="m3 11 3-3 2 2 2-3 3 4" /><circle cx="5" cy="6" r=".7" fill="currentColor" stroke="none" /></>,
   output: <path d="M7 3h6v10H7M2 8h8M7 5l3 3-3 3" />,
+  split: <path d="M2 8h3c3 0 2-5 5-5h4M5 8h9M5 8c3 0 2 5 5 5h4" />,
+  combine: <path d="M2 3h3c3 0 2 5 5 5h4M2 8h8M2 13h3c3 0 2-5 5-5" />,
   radial: <><circle cx="8" cy="8" r="5.6" /><circle cx="8" cy="8" r="2.6" /><path d="M8 2.4V8l4 4" /></>,
   transform: <><path d="M4.6 4.6a4.8 4.8 0 1 1 .2 6.9M4.6 2v3.2h3.2" /><rect x="6.4" y="6.4" width="3.2" height="3.2" /></>,
   shape: <><circle cx="5" cy="5" r="2.7" /><rect x="8.5" y="8.5" width="5.2" height="5.2" rx=".5" /><path d="M3 13 13 3" /></>,

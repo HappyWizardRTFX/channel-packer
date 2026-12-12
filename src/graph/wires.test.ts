@@ -99,7 +99,8 @@ it('uses defaults for old settings, keeps distinct custom keys, and respects mod
 it('allows a shared T shortcut while a drag can only commit the knife', () => {
   const clean = { altKey: false, shiftKey: false, ctrlKey: false, metaKey: false };
   const expected = { multiply: 'KeyG', add: 'KeyA', power: 'KeyE', lerp: 'KeyX', subtract: 'KeyR',
-    divide: 'KeyD', shape: 'KeyQ', transform: 'KeyT', output: 'KeyW', image: 'KeyZ', posterize: 'KeyS', radial: 'KeyC', oneMinus: 'KeyO' };
+    divide: 'KeyD', shape: 'KeyQ', transform: 'KeyT', output: 'KeyW', image: 'KeyZ', posterize: 'KeyS', radial: 'KeyC', oneMinus: 'KeyO',
+    split: 'KeyB', combine: 'KeyV' };
   expect(defaultGraphKeys.create).toEqual(expected);
   for (const [command, key] of Object.entries(expected)) {
     expect(heldNodeKey(defaultGraphKeys, new Set([key]), clean)).toBe(command);
@@ -109,6 +110,8 @@ it('allows a shared T shortcut while a drag can only commit the knife', () => {
   expect(dragCommand(true, false, 'multiply')).toBeUndefined();
   expect(dragCommand(false, true, undefined)).toBeUndefined();
   const custom = normalizeGraphKeys({ cut: 'KeyT', create: { multiply: 'KeyV', circle: '' } });
+  expect(custom.create.combine).toBe('');
+  expect(normalizeGraphKeys({ create: { oneMinus: 'KeyB' } }).create).toMatchObject({ split: '', oneMinus: 'KeyB' });
   expect(heldNodeKey(custom, new Set(['KeyV']), clean)).toBe('multiply');
   expect(heldNodeKey(custom, new Set(['KeyQ']), clean)).toBeUndefined();
   expect(heldNodeKey(custom, new Set(['KeyV']), { ...clean, ctrlKey: true })).toBeUndefined();

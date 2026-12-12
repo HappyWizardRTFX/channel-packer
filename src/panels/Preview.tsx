@@ -11,6 +11,7 @@ export function Preview({ height }: { height: number }) {
   const mode = useEditor((state) => state.mode);
   const square = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(1);
+  const [tiled, setTiled] = useState(false);
   useEffect(() => { setZoom(1); }, [target]);
   useEffect(() => {
     const element = square.current;
@@ -26,6 +27,9 @@ export function Preview({ height }: { height: number }) {
   return <section className="preview" style={{ height }}>
     <div className="preview-header">
       <h2 className="section-title ellipsis" title={node && nodeTitle(node)}>Preview{node ? ' · ' + nodeTitle(node) : ''}</h2>
+      <button className={'btn preview-pin' + (tiled ? ' accent' : '')} disabled={!node}
+        title="Repeat the preview in a 3 × 3 grid to check seams" aria-label="Tile preview"
+        aria-pressed={tiled} onClick={() => { setTiled(!tiled); setZoom(1); }}>3×3</button>
       <button className={'btn preview-pin' + (pinned ? ' accent' : '')} disabled={!node}
         title={pinned ? 'Unpin preview' : 'Pin this texture'}
         aria-pressed={!!pinned} onClick={() => useEditor.getState().togglePreviewPin()}>
@@ -35,7 +39,7 @@ export function Preview({ height }: { height: number }) {
     <div className="preview-space">
       <div className="preview-square checker" ref={square} title={node ? 'Scroll to zoom · Double-click to reset' : undefined}
         onDoubleClick={() => setZoom(1)}>
-        {node && <TextureCanvas node={node} mode={mode} zoom={zoom} />}
+        {node && <TextureCanvas node={node} mode={mode} zoom={zoom} tiled={tiled} />}
       </div>
     </div>
     <div className="view-buttons">

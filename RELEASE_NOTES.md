@@ -1,6 +1,17 @@
-# Channel Packer 0.2.4
+# Channel Packer 0.3.0
 
-## Clipboard images and One Minus
+## Quick export and channel routing
+
+- **Quick Export** and **Ctrl+E** use the last selected Output while you work on other nodes. Pick a different Output above the button or use **Ctrl+Shift+E** to export all of them.
+- Choose **Save to** and check **Default for new outputs** to reuse a folder after restarting. Opened projects and portable copies keep their destinations.
+- **Split Channels** (**B** + left click) extracts any one to four channels. **Combine Channels** (**V** + left click) remaps masks, fills, and inversions into one RGBA texture. Both shortcuts can be changed in Settings. Existing custom bindings take priority.
+- New **Transform** nodes use **Seamless**. Fractional offsets sample across the seam even when resizing a source. Rotations or sizes that leave partial repeats get a narrow edge blend. Choose **Repeat** for unblended wrapping or **Clamp** for a clear border. Check joins with **3×3** in Preview.
+- A channel that an output never reads can no longer change its resolution or block export because its file is missing.
+- The app checks before overwriting an imported source texture, even with routine overwrite prompts disabled. A new file appearing after the check is protected from automatic replacement.
+
+Projects with the new channel nodes require version 0.3.0 or later. Older projects retain their saved Transform edge modes. If a previous graph clips at the edges, choose **Seamless** or **Repeat** on the affected Transform.
+
+## Clipboard images and One Minus in 0.2.4
 
 - Copy a picture in a web browser and press **Ctrl+V** in the graph. An Image node appears at the pointer, selected and ready to wire. Pasted textures also appear in Library. Normal paste remains available while editing a field.
 - Pasted sources are stored under **Pictures → Channel Packer → Clipboard**. Repeat pastes share identical source files. Saving immediately after a paste waits for it to finish. Portable project copies include pasted images.
@@ -26,12 +37,15 @@
 
 ## Windows installer
 
-Download `Channel-Packer-0.2.4-x64-setup.exe` and verify it against `SHA256SUMS.txt`. Save open projects and close Channel Packer before upgrading. The Windows x64 installer is unsigned.
+Download `Channel-Packer-0.3.0-x64-setup.exe` and verify it against `SHA256SUMS.txt`. Save open projects and close Channel Packer before upgrading. The Windows x64 installer is unsigned.
 
 ## Verification
 
-The Windows build passed 39 Rust tests and 31 Vitest tests. These cover browser clipboard representations, binary transfer, undo and redo, immediate save and close, repeated or concurrent pastes, portable projects, and PNG export with transparency. An offscreen OpenGL ES check passed 80 numerical and displayed channel comparisons across five One Minus preview plans.
+Automated checks cover folder preferences, output selection, overwrite protection, channel mapping, undo, project round trips, and exact PNG pixels after remapping and offset. Offscreen OpenGL ES checks cover signed fractional shifts, edge blending on square and rectangular tiles, wrap and clamp behavior, and the 3×3 preview.
 
 ## Manual check
 
-Use **Copy image** on a colorful picture in a browser. Point at the graph and press **Ctrl+V**. Connect the new Image node's RGBA pin to **One Minus**, then connect its RGBA output to **Output**. Check the complementary colors in Preview. For a transparent PNG, compare the A view with **Invert alpha** off and on. Save, reopen the project, and export a PNG.
+1. Connect a seamless RGBA image to **Split Channels**. Leave **R** and **A** enabled. Connect those two masks to **G** and **R** in **Combine Channels**.
+2. Connect Combine to **Transform** and Transform to **Output**. Select the RGB view and turn on **3×3**. Set Offset X to 12.5% and then 100%. The last setting should match 0%.
+3. Pick **Save to**, check **Default for new outputs**, then select Transform and press **Ctrl+E**. Verify that the named Output exports a single texture.
+4. Save the project, restart the app, and check the new Output's folder. Open the saved project to verify the wires and settings.

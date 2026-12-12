@@ -5,8 +5,8 @@ import type { Node, ViewMode } from '../state/model';
 import { useEditor } from '../state/store';
 import { Icon } from './Icon';
 
-export function TextureCanvas({ node, mode = 'RGBA', zoom = 1, compact = false }: {
-  node: Node; mode?: ViewMode; zoom?: number; compact?: boolean;
+export function TextureCanvas({ node, mode = 'RGBA', zoom = 1, compact = false, tiled = false }: {
+  node: Node; mode?: ViewMode; zoom?: number; compact?: boolean; tiled?: boolean;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const nodes = useEditor((state) => state.graph.nodes);
@@ -19,7 +19,7 @@ export function TextureCanvas({ node, mode = 'RGBA', zoom = 1, compact = false }
     const draw = () => {
       if (!target.clientWidth) return;
       try {
-        renderTexture(target, node, nodes, assets, mode, zoom);
+        renderTexture(target, node, nodes, assets, mode, zoom, tiled);
         setError('');
       } catch (err) {
         target.getContext('2d')?.clearRect(0, 0, target.width, target.height);
@@ -36,7 +36,7 @@ export function TextureCanvas({ node, mode = 'RGBA', zoom = 1, compact = false }
       cancelAnimationFrame(frame);
       window.removeEventListener('channel-preview-reset', schedule);
     };
-  }, [node, nodes, assets, mode, zoom]);
+  }, [node, nodes, assets, mode, zoom, tiled]);
   return <>
     <canvas className="texture-canvas" ref={canvas} aria-label={mode + ' texture preview'} />
     {error && <span className="preview-error" title={error} role={compact ? undefined : 'status'}>

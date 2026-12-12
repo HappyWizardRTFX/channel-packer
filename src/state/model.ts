@@ -64,10 +64,11 @@ export interface TransformSettings {
   offsetX: number;
   offsetY: number;
   clamp: boolean;
+  seamless: boolean;
 }
 
 export const defaultTransform: TransformSettings = {
-  op: 'transform', percent: 100, rotation: 0, offsetX: 0, offsetY: 0, clamp: true,
+  op: 'transform', percent: 100, rotation: 0, offsetX: 0, offsetY: 0, clamp: false, seamless: true,
 };
 
 export interface RadialSettings { op: 'radial'; vertical: boolean; twist: number; }
@@ -101,6 +102,22 @@ export interface OneMinusNode {
   position: Position;
   inputs: { texture: Input };
   invertAlpha: boolean;
+}
+
+export interface SplitNode {
+  id: string;
+  kind: 'split';
+  position: Position;
+  inputs: { texture: Input };
+  channels: Channel[];
+}
+
+export interface CombineNode {
+  id: string;
+  kind: 'combine';
+  position: Position;
+  inputs: Record<OutputPort, Input>;
+  channels: Channel[];
 }
 
 export const shapeForms = { circle: 'Circle', square: 'Square', line: 'Line' } as const;
@@ -160,8 +177,8 @@ export interface OutputNode {
   export: ExportSettings;
 }
 
-export type Node = ImageNode | OutputNode | UvNode | PosterizeNode | OneMinusNode | ShapeNode | MathNode;
-export type InputNode = MathNode | OutputNode | UvNode | PosterizeNode | OneMinusNode;
+export type InputNode = MathNode | OutputNode | UvNode | PosterizeNode | OneMinusNode | SplitNode | CombineNode;
+export type Node = ImageNode | ShapeNode | InputNode;
 export interface Graph { nodes: Node[]; library: string[] }
 export interface Project {
   version: 1;
@@ -186,7 +203,11 @@ export const stem = (path: string) => basename(path).replace(/\.[^.]+$/, '');
 export const directory = (path: string) => path.replaceAll('\\', '/').replace(/[^/]+$/, '');
 export const join = (dir: string, file: string) => dir.replaceAll('\\', '/').replace(/\/+$/, '') + '/' + file;
 export const freshInput = (fill: number): Input => ({ source: null, fill, invert: false });
+export const channelInputs = () => ({
+  r: freshInput(0), g: freshInput(0), b: freshInput(0), a: freshInput(1),
+});
 export const edgeKey = (id: string, port: Port) => JSON.stringify([id, port]);
+export const channelPort = (channel: Channel) => outputPorts[channels.indexOf(channel)];
 export function nodeTitle(node: Node) {
   switch (node.kind) {
     case 'image': return basename(node.path);
@@ -194,6 +215,8 @@ export function nodeTitle(node: Node) {
     case 'uv': return uvOperations[node.settings.op];
     case 'posterize': return 'Posterize';
     case 'oneMinus': return 'One Minus';
+    case 'split': return 'Split Channels';
+    case 'combine': return 'Combine Channels';
     case 'shape': return 'Shapes';
     case 'output': return node.name || 'Output';
   }
@@ -203,12 +226,17 @@ export function hasInputs(node: Node): node is InputNode {
   return node.kind !== 'image' && node.kind !== 'shape';
 }
 
-export function takesTexture(node: Node): node is UvNode | PosterizeNode | OneMinusNode {
-  return node.kind === 'uv' || node.kind === 'posterize' || node.kind === 'oneMinus';
+export function takesTexture(node: Node): node is UvNode | PosterizeNode | OneMinusNode | SplitNode {
+  return node.kind === 'uv' || node.kind === 'posterize' || node.kind === 'oneMinus' || node.kind === 'split';
+}
+
+export function channelPorts(node: OutputNode | CombineNode): readonly OutputPort[] {
+  if (node.kind === 'output') return outputPorts;
+  return outputPorts.filter((_, index) => node.channels.includes(channels[index]));
 }
 
 export function inputPorts(node: InputNode): readonly Port[] {
-  if (node.kind === 'output') return outputPorts;
+  if (node.kind === 'output' || node.kind === 'combine') return channelPorts(node);
   if (takesTexture(node)) return ['texture'];
   return node.op === 'lerp' ? ['a', 'b', 'alpha'] : ['a', 'b'];
 }
@@ -220,24 +248,42 @@ export function portInput(node: InputNode, port: Port): Input {
 export function sourceLabel(nodes: Node[], source: NonNullable<Input['source']>): string {
   const node = nodes.find((candidate) => candidate.id === source.nodeId);
   if (!node) return 'Missing source';
-  if (takesTexture(node)) return nodeTitle(node) + ' · ' + source.channel;
+  if (takesTexture(node) || node.kind === 'combine') return nodeTitle(node) + ' · ' + source.channel;
   if (node.kind !== 'image') return nodeTitle(node);
   const name = stem(node.path);
   return (name.startsWith('T_') ? name.split('_').at(-1) : name) + ' · ' + source.channel;
 }
 
-export function upstream(nodes: Node[], inputs: Input[]): ImageNode[] {
+export function upstream(nodes: Node[], inputs: Pick<Input, 'source'>[]): ImageNode[] {
   const byId = new Map(nodes.map((node) => [node.id, node]));
-  const stack = [...inputs].reverse();
+  const stack = inputs.map((input) => input.source).reverse();
   const visited = new Set<string>();
   const images: ImageNode[] = [];
   while (stack.length) {
-    const id = stack.pop()?.source?.nodeId;
-    if (!id || visited.has(id)) continue;
-    visited.add(id);
-    const node = byId.get(id);
-    if (node?.kind === 'image') images.push(node);
-    if (node && hasInputs(node)) stack.push(...inputPorts(node).map((port) => portInput(node, port)).reverse());
+    const source = stack.pop();
+    if (!source) continue;
+    const node = byId.get(source.nodeId);
+    if (!node) continue;
+    const channel = source.channel;
+    const key = JSON.stringify([node.id, node.kind === 'image' ? null : channel]);
+    if (visited.has(key)) continue;
+    visited.add(key);
+    if (node.kind === 'image') images.push(node);
+    if (!hasInputs(node)) continue;
+    if (!isBundle(channel) && channel !== 'Value') {
+      if (node.kind === 'combine') {
+        stack.push(node.inputs[channelPort(channel)].source);
+        continue;
+      }
+      if (takesTexture(node)) {
+        const texture = node.inputs.texture.source;
+        if (texture && isBundle(texture.channel)) {
+          stack.push({ nodeId: texture.nodeId, channel });
+          continue;
+        }
+      }
+    }
+    stack.push(...inputPorts(node).map((port) => portInput(node, port).source).reverse());
   }
   return images;
 }
@@ -249,7 +295,10 @@ export function extentFor(node: Node, nodes: Node[], assets: Record<string, Asse
   }
   if (node.kind === 'shape') return [1024, 1024];
   if (node.kind === 'output' && !useSource && node.export.size !== 'source') return [node.export.size, node.export.size];
-  const sizes = upstream(nodes, inputPorts(node).map((port) => portInput(node, port))).map((image) => extentFor(image, nodes, assets));
+  const inputs = node.kind === 'split'
+    ? node.channels.map((channel) => ({ source: { nodeId: node.id, channel } }))
+    : inputPorts(node).map((port) => portInput(node, port));
+  const sizes = upstream(nodes, inputs).map((image) => extentFor(image, nodes, assets));
   sizes.sort(([aw, ah], [bw, bh]) => bw * bh - aw * ah || bw - aw || bh - ah);
   return sizes[0] ?? [1024, 1024];
 }

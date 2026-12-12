@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { defaultTransform, defaultViewport, edgeKey, editFormat, extentFor, pathKey, projectFrom, warnsJpeg } from './model';
 import type { ImageNode, OutputNode, MathNode, PosterizeNode, ShapeNode, UvNode } from './model';
 import { previewPlan } from '../gl/renderer';
+import { edgesAtPin } from '../graph/wirePins';
 import { useEditor } from './store';
 import { scrubNumber } from '../components/useNumericScrub';
 
@@ -249,6 +250,99 @@ describe('new projects and preview', () => {
   });
 });
 
+describe('channel routing', () => {
+  const split = () => store().graph.nodes.find((node) => node.kind === 'split')!;
+  const combine = () => store().graph.nodes.find((node) => node.kind === 'combine')!;
+  beforeEach(() => {
+    store().replace({ version: 1, nodes: [image], outputs: [], view: defaultViewport }, null);
+    store().addOutput(position);
+    store().addSplit(position);
+    store().addCombine(position);
+    expect(store().connect(image.id, 'RGBA', split().id, 'texture')).toBe(true);
+  });
+
+  it('can pack only two channels, swap them, invert, preview and reopen the same graph', () => {
+    store().setChannels(split().id, ['A', 'R', 'R']);
+    store().setChannels(combine().id, ['R', 'G']);
+    expect(split().channels).toEqual(['R', 'A']);
+    expect(store().connect(split().id, 'G', combine().id, 'r')).toBe(false);
+    expect(store().connect(split().id, 'A', combine().id, 'r')).toBe(true);
+    expect(store().connect(split().id, 'R', combine().id, 'g')).toBe(true);
+    store().patchInput(combine().id, 'r', { invert: true });
+    expect(store().connect(combine().id, 'RGBA', output().id, 'rgba')).toBe(true);
+    expect(store().connect(combine().id, 'RGBA', split().id, 'texture')).toBe(false);
+    expect(store().connect(combine().id, 'R', output().id, 'a')).toBe(false);
+    const saved = projectFrom(store().graph, store().view);
+    store().newProject();
+    store().replace(JSON.parse(JSON.stringify(saved)), null);
+    expect(combine().channels).toEqual(['R', 'G']);
+    const order = previewPlan(output(), store().graph.nodes).order;
+    expect(order.map((step) => step.inputs[0].source?.channel)).toEqual(['A', 'A', 'R', 'R', undefined, undefined]);
+    expect(order[1].inputs[0].invert).toBe(true);
+    expect(order.slice(-2).map((step) => step.inputs[0].fill)).toEqual([0, 1]);
+    expect(edgesAtPin(store().graph.nodes, { nodeId: combine().id, socket: 'RGBA', direction: 'source' })).toHaveLength(4);
+    expect(edgesAtPin(store().graph.nodes, { nodeId: combine().id, socket: 'rgba', direction: 'target' })).toHaveLength(2);
+  });
+
+  it('disconnects only hidden pins, undoes all affected wires together and previews a single mask', () => {
+    store().connect(split().id, 'A', combine().id, 'g');
+    store().connect(split().id, 'A', output().id, 'r');
+    store().connect(split().id, 'B', output().id, 'a');
+    store().patchInput(combine().id, 'g', { invert: true });
+    store().setChannels(split().id, ['B']);
+    expect(combine().inputs.g).toMatchObject({ source: null, invert: false });
+    expect(output().inputs.r.source).toBeNull();
+    expect(output().inputs.a.source?.channel).toBe('B');
+    store().setChannels(split().id, []);
+    expect(split().channels).toEqual(['B']);
+    const plan = previewPlan(split(), store().graph.nodes);
+    expect(plan.order).toHaveLength(1);
+    expect(plan.result.map((input) => input.source?.channel)).toEqual(['B', 'B', 'B', 'B']);
+    store().undo();
+    expect(combine().inputs.g).toMatchObject({ source: { channel: 'A' }, invert: true });
+    expect(output().inputs.r.source?.channel).toBe('A');
+  });
+
+  it('matches bundle pins by channel and resets hidden inputs to their neutral fills', () => {
+    store().setChannels(combine().id, ['G', 'A']);
+    expect(store().connect(image.id, 'RGBA', combine().id, 'rgba')).toBe(true);
+    expect(Object.values(combine().inputs).map((input) => input.source?.channel)).toEqual([undefined, 'G', undefined, 'A']);
+    store().setChannels(combine().id, ['A']);
+    expect(store().connect(image.id, 'RGB', combine().id, 'rgba')).toBe(false);
+    expect(store().connect(image.id, 'R', combine().id, 'g')).toBe(false);
+    store().setChannels(combine().id, ['G']);
+    expect(combine().inputs.a).toEqual({ fill: 1, source: null, invert: false });
+    store().patchInput(combine().id, 'g', { fill: 0.6 });
+    store().patchInput(combine().id, 'g', { fill: 1.6 });
+    expect(combine().inputs.g.fill).toBe(0.6);
+    expect(store().connect(image.id, 'RGB', split().id, 'texture')).toBe(true);
+    expect(previewPlan(split(), store().graph.nodes).order[3].inputs[0]).toMatchObject({ fill: 1, source: null });
+  });
+
+  it('does not use a larger source bound to a different channel when sizing a texture chain', () => {
+    const large = { ...image, id: 'large', path: 'large.png', info: { ...image.info, width: 4096, height: 4096 } };
+    const doc = projectFrom(store().graph, store().view);
+    store().replace({ ...doc, nodes: [...doc.nodes, large] }, null);
+    store().connect(image.id, 'A', combine().id, 'g');
+    store().connect(large.id, 'B', combine().id, 'b');
+    store().addUv('transform', position);
+    const uv = store().active!;
+    store().connect(combine().id, 'RGBA', uv, 'texture');
+    store().connect(uv, 'RGBA', split().id, 'texture');
+    store().setChannels(split().id, ['G']);
+    store().connect(split().id, 'G', output().id, 'a');
+    expect(extentFor(output(), store().graph.nodes, {})).toEqual([1200, 800]);
+    expect(extentFor(split(), store().graph.nodes, {})).toEqual([1200, 800]);
+    expect(extentFor(combine(), store().graph.nodes, {})).toEqual([4096, 4096]);
+    expect(previewPlan(output(), store().graph.nodes).order.map((step) => step.inputs[0].source?.nodeId)).not.toContain('large');
+    const wrap = () => previewPlan(output(), store().graph.nodes).repeat;
+    expect(wrap().get(pathKey(image.path))).toEqual([true, true]);
+    expect(wrap().has(pathKey(large.path))).toBe(false);
+    store().patchUv(uv, { op: 'transform', clamp: true });
+    expect(wrap().size).toBe(0);
+  });
+});
+
 describe('spatial nodes', () => {
   beforeEach(() => {
     store().replace({ version: 1, nodes: [image], outputs: [], view: defaultViewport }, null);
@@ -268,11 +362,18 @@ describe('spatial nodes', () => {
     expect(plan.order[0].inputs[0].source?.nodeId).toBe(image.id);
     expect(plan.order[1].inputs[0].grid).toBe(true);
     expect(plan.order[1].parameter).toBe(1);
+    expect(plan.order[1].seamless).toBe(true);
 
     store().patchUv(uv.id, { ...defaultTransform, percent: 50, rotation: 90, offsetX: 25, offsetY: -10, clamp: false });
     expect(previewPlan(output(), store().graph.nodes).order[1]).toMatchObject({ parameter: 0.5, toggle: false, transform: [0, 1, 0.25, -0.1] });
     store().undo();
-    expect(previewPlan(output(), store().graph.nodes).order[1]).toMatchObject({ parameter: 1, toggle: true, transform: [1, 0, 0, 0] });
+    expect(previewPlan(output(), store().graph.nodes).order[1]).toMatchObject({ parameter: 1, toggle: false, transform: [1, 0, 0, 0] });
+    store().patchUv(uv.id, { ...defaultTransform, offsetX: 100, offsetY: -100 });
+    expect(previewPlan(output(), store().graph.nodes).order[1]).toMatchObject({ toggle: false, transform: [1, 0, 0, 0] });
+    store().patchUv(uv.id, { ...defaultTransform, offsetX: 100, offsetY: -100, clamp: true });
+    expect(previewPlan(output(), store().graph.nodes).order[1]).toMatchObject({ toggle: true, seamless: false, transform: [1, 0, 1, -1] });
+    store().patchUv(uv.id, { op: 'transform', clamp: false, seamless: false });
+    expect(previewPlan(output(), store().graph.nodes).order[1]).toMatchObject({ toggle: false, seamless: false, transform: [1, 0, 0, 0] });
   });
 
   it('accepts a scalar mask and rejects a cycle through UV and Multiply', () => {
@@ -291,6 +392,17 @@ describe('spatial nodes', () => {
     const plan = previewPlan(output(), store().graph.nodes);
     expect(plan.order.map((step) => JSON.parse(step.key)[0])).toEqual([circle.id, uv.id, uv.id, multiply.id]);
     expect(plan.refs.get(JSON.stringify([circle.id, 'Value']))).toBe(2);
+  });
+
+  it('wraps just the angular axis when resampling a strip for radial coordinates', () => {
+    store().addUv('radial', position);
+    const uv = store().active!;
+    store().connect(image.id, 'RGBA', uv, 'texture');
+    store().connect(uv, 'RGBA', output().id, 'rgba');
+    const wrap = () => previewPlan(output(), store().graph.nodes).repeat.get(pathKey(image.path));
+    expect(wrap()).toEqual([true, false]);
+    store().patchUv(uv, { op: 'radial', vertical: true });
+    expect(wrap()).toEqual([false, true]);
   });
 
   it('records a softness drag as one edit and preserves the Boolean invert setting', () => {

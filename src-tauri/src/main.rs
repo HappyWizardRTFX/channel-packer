@@ -121,11 +121,10 @@ async fn export_outputs(
     project: project::Project,
     ids: Vec<String>,
     approved: Vec<String>,
-    force: bool,
     cache: State<'_, assets::ImageCache>,
 ) -> Result<Vec<export::Report>, String> {
     let cache = cache.inner().clone();
-    work(move || export::run(&cache, &project, &ids, &approved, force)).await
+    work(move || export::run(&cache, &project, &ids, &approved)).await
 }
 
 #[tauri::command]

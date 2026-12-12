@@ -6,7 +6,8 @@ import { NumberField } from '../components/NumberField';
 import { Resettable } from '../components/Resettable';
 import { useNumericScrub } from '../components/useNumericScrub';
 import { TextureCanvas } from '../components/TextureCanvas';
-import { extentFor, formatExtent, formatOptions, outputFill, outputPorts, sourceLabel, upstream } from '../state/model';
+import { channelPorts, extentFor, formatExtent, formatOptions, outputFill, sourceLabel, upstream } from '../state/model';
+import type { CombineNode, OutputNode as PackedOutput } from '../state/model';
 import { useEditor } from '../state/store';
 import type { OutputFlow } from './types';
 
@@ -42,7 +43,6 @@ export function OutputNode({ id, data, selected }: NodeProps<OutputFlow>) {
   const { node } = data;
   const graph = useEditor((state) => state.graph);
   const assets = useEditor((state) => state.assets);
-  const patch = useEditor((state) => state.patchInput);
   const [width, height] = extentFor(node, graph.nodes, assets);
   const format = formatOptions[node.export.format].label;
   const depth = node.export.format === 'jpg' ? 'Quality ' + node.export.jpgQuality :
@@ -54,16 +54,27 @@ export function OutputNode({ id, data, selected }: NodeProps<OutputFlow>) {
       <div className="node-meta mono">{format}<br />{formatExtent([width, height])}<br />{depth}<br />
         {node.export.format === 'jpg' ? 'RGB' : 'RGBA'}</div>
     </div>
+    <ChannelInputs node={node} />
+  </article>;
+}
+
+export function ChannelInputs({ node }: { node: PackedOutput | CombineNode }) {
+  const { id } = node;
+  const nodes = useEditor((state) => state.graph.nodes);
+  const assets = useEditor((state) => state.assets);
+  const patch = useEditor((state) => state.patchInput);
+  const [width, height] = extentFor(node, nodes, assets);
+  return <>
     <div className="input-row bundle-input">
       <Handle id="rgba" type="target" position={Position.Left} title="Connect an RGB or RGBA bundle" className="socket channel-RGBA" />
-      <span className="mono">RGBA</span><span className="muted">All channels</span>
+      <span className="mono">RGBA</span><span className="muted">Match channels</span>
     </div>
-    {outputPorts.map((port) => {
+    {channelPorts(node).map((port) => {
       const input = node.inputs[port];
       const channel = port.toUpperCase();
-      const label = input.source ? sourceLabel(graph.nodes, input.source) + (input.invert ? ' · inverted' : '') : 'Not connected → fill';
-      const resized = input.source && upstream(graph.nodes, [input]).some((image) => {
-        const [w, h] = extentFor(image, graph.nodes, assets);
+      const label = input.source ? sourceLabel(nodes, input.source) + (input.invert ? ' · inverted' : '') : 'Fill';
+      const resized = input.source && upstream(nodes, [input]).some((image) => {
+        const [w, h] = extentFor(image, nodes, assets);
         return w !== width || h !== height;
       });
       return <div key={port} className={'input-row channel-' + channel}>
@@ -81,5 +92,5 @@ export function OutputNode({ id, data, selected }: NodeProps<OutputFlow>) {
           onAdjust={(fill, gesture) => patch(id, port, { fill }, gesture)} />}
       </div>;
     })}
-  </article>;
+  </>;
 }

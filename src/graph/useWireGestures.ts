@@ -85,7 +85,8 @@ export function useWireGestures(
         disarm();
         return;
       }
-      if (event.defaultPrevented || event.repeat || document.querySelector('dialog[open]') ||
+      if (event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+          document.querySelector('dialog[open]') ||
           (event.target instanceof Element && event.target.closest(editors))) return;
       held.current.add(event.code);
     };

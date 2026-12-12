@@ -51,8 +51,8 @@ export const openFolder = (path: string) => invoke<void>('open_output_folder', {
 
 export interface ExportReport { path: string; error?: string; }
 export const exportPlan = (project: Project, ids: string[]) =>
-  invoke<{ existing: string[] }>('plan_exports', { project, ids });
-export const exportFiles = (project: Project, ids: string[], approved: string[], force: boolean) =>
-  invoke<ExportReport[]>('export_outputs', { project, ids, approved, force });
+  invoke<{ existing: string[]; overwritesSource: boolean }>('plan_exports', { project, ids });
+export const exportFiles = (project: Project, ids: string[], approved: string[]) =>
+  invoke<ExportReport[]>('export_outputs', { project, ids, approved });
 
 export const message = (err: unknown) => err instanceof Error ? err.message : String(err);

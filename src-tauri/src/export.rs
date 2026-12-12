@@ -1,7 +1,7 @@
 use crate::{
     assets::ImageCache,
     image_io, pack,
-    project::{Output, Project},
+    project::{Node, Output, Project},
 };
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -16,8 +16,10 @@ struct Job<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Plan {
     pub existing: Vec<String>,
+    pub overwrites_source: bool,
 }
 
 #[derive(Serialize)]
@@ -130,14 +132,42 @@ fn jobs<'a>(project: &'a Project, ids: &[String]) -> Result<Vec<Job<'a>>> {
 
 pub fn plan(project: &Project, ids: &[String]) -> Result<Plan> {
     let mut existing = Vec::new();
+    let mut destinations = HashSet::new();
+    let mut filenames = HashSet::new();
     for job in jobs(project, ids)? {
         for destination in &job.destinations {
             if destination.try_exists()? {
                 existing.push(destination.to_string_lossy().into_owned());
+                destinations.insert(key(destination));
+                if let Some(name) = destination.file_name() {
+                    filenames.insert(key(Path::new(name)));
+                }
             }
         }
     }
-    Ok(Plan { existing })
+    // Even when routine replacements are automatic, ask before overwriting an
+    // imported texture. Avoid opening unrelated files on removable or network drives.
+    let overwrites_source = !existing.is_empty()
+        && project
+            .nodes
+            .iter()
+            .filter_map(|node| match node {
+                Node::Image { path, .. } => Some(path),
+                _ => None,
+            })
+            .chain(project.library.iter())
+            .any(|path| {
+                let path = Path::new(path);
+                path.file_name()
+                    .is_some_and(|name| filenames.contains(&key(Path::new(name))))
+                    && (destinations.contains(&key(path))
+                        || dunce::canonicalize(path)
+                            .is_ok_and(|resolved| destinations.contains(&key(&resolved))))
+            });
+    Ok(Plan {
+        existing,
+        overwrites_source,
+    })
 }
 
 fn write(destination: &Path, bytes: &[u8], overwrite: bool) -> Result<()> {
@@ -164,7 +194,6 @@ pub fn run(
     project: &Project,
     ids: &[String],
     approved: &[String],
-    force: bool,
 ) -> Result<Vec<Report>> {
     let jobs = jobs(project, ids)?;
     let approved: HashSet<_> = approved.iter().map(|path| key(Path::new(path))).collect();
@@ -211,7 +240,7 @@ pub fn run(
             }
         };
         for destination in job.destinations {
-            let overwrite = force || approved.contains(&key(&destination));
+            let overwrite = approved.contains(&key(&destination));
             let result = write(&destination, &bytes, overwrite);
             let error = result.err().map(|err| format!("{err:#}"));
             let failed = error.is_some();

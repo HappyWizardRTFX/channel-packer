@@ -1,5 +1,7 @@
 use crate::image_io::{self, Extent, ImageData, Plane};
-use crate::project::{Input, Layout, MathKind, Node, Output, Project, Size, Socket, Source};
+use crate::project::{
+    Input, Layout, MathKind, Node, Output, Project, Size, Socket, Source, UvSettings,
+};
 use crate::spatial;
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -78,16 +80,29 @@ impl<'a> From<&'a Input> for Port<'a> {
     }
 }
 
-fn one_minus_port(input: &Input, channel: Socket, invert_alpha: bool) -> Port<'_> {
-    let source = input.source.as_ref().map(|source| source.channel);
-    if source == Some(Socket::RGB) && channel == Socket::A {
-        return Port { key: None, fill: 1.0, invert: false };
+fn texture_port(input: &Input, channel: Socket) -> Port<'_> {
+    if input
+        .source
+        .as_ref()
+        .is_some_and(|source| source.channel == Socket::RGB)
+        && channel == Socket::A
+    {
+        return Port {
+            key: None,
+            fill: 1.0,
+            invert: false,
+        };
     }
     Port {
         key: texture_key(input, channel),
         fill: 0.0,
-        invert: source.is_some() && (source != Some(Socket::RGBA) || channel != Socket::A || invert_alpha),
+        invert: false,
     }
+}
+
+fn combined_port(inputs: &crate::project::OutputInputs, channel: Socket) -> Port<'_> {
+    let index = channel.channel().expect("validated color channel");
+    inputs.channels()[index].into()
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -140,7 +155,7 @@ impl Operand {
 enum Instruction {
     Math(MathKind, [Operand; 3]),
     Read(Operand),
-    Warp(spatial::Warp, usize),
+    Warp(spatial::Warp, Option<usize>),
     Posterize(Operand, u8),
     Mask(spatial::Mask),
 }
@@ -178,7 +193,9 @@ impl<const N: usize> Plan<'_, N> {
                                 math(op, a, b, alpha)
                             }
                             Instruction::Warp(warp, plane) => {
-                                warp.sample(&planes[plane], pixel, extent)
+                                // An RGB bundle contributes an opaque plane inside the texture bounds.
+                                let source = plane.map_or(&Plane::Constant(1.0), |i| &planes[i]);
+                                warp.sample(source, pixel, extent)
                             }
                             Instruction::Read(input) => input.value(pixel, planes, registers),
                             Instruction::Posterize(input, levels) => {
@@ -236,6 +253,16 @@ fn compile<'a, const N: usize>(
             resolved.insert(key, Read::Plane(plane_index(key)));
             continue;
         }
+        let mut single = |port: Port<'a>| {
+            if let Some(source) = port.key {
+                if !finish && !resolved.contains_key(&source) {
+                    stack.push((key, true));
+                    stack.push((source, false));
+                    return None;
+                }
+            }
+            Some(operand(port, &resolved))
+        };
         let step = match node {
             Node::Math { op, inputs, .. } => {
                 let ports = [&inputs.a, &inputs.b].map(Port::from);
@@ -254,49 +281,59 @@ fn compile<'a, const N: usize>(
                     );
                     continue;
                 }
-                Instruction::Math(*op, ports.map(|arg| operand(arg, &resolved)))
+                Some(Instruction::Math(
+                    *op,
+                    ports.map(|arg| operand(arg, &resolved)),
+                ))
             }
             Node::Uv {
                 inputs, settings, ..
             } => {
-                let Some(source) = texture_key(&inputs.texture, key.1) else {
+                if inputs.texture.source.is_none() {
                     resolved.insert(key, Read::Fill(0.0));
                     continue;
-                };
-                Instruction::Warp((*settings).into(), plane_index(source))
-            }
-            Node::OneMinus { inputs, invert_alpha, .. } => {
-                let port = one_minus_port(&inputs.texture, key.1, *invert_alpha);
-                if let Some(source) = port.key {
-                    if !finish {
-                        stack.push((key, true));
-                        stack.push((source, false));
-                        continue;
-                    }
                 }
-                Instruction::Read(operand(port, &resolved))
+                let source = texture_port(&inputs.texture, key.1);
+                Some(Instruction::Warp(
+                    (*settings).into(),
+                    source.key.map(&mut plane_index),
+                ))
             }
-            Node::Posterize { inputs, levels, .. } => {
-                let Some(source) = texture_key(&inputs.texture, key.1) else {
-                    resolved.insert(key, Read::Fill(0.0));
-                    continue;
-                };
-                if !finish {
-                    stack.push((key, true));
-                    stack.push((source, false));
-                    continue;
-                }
-                Instruction::Posterize(
-                    Operand {
-                        read: resolved[&source],
-                        invert: false,
-                    },
-                    *levels,
-                )
+            Node::Combine { inputs, .. } => {
+                single(combined_port(inputs, key.1)).map(Instruction::Read)
             }
-            Node::Shape { settings, .. } => Instruction::Mask((*settings).into()),
+            Node::Split { inputs, .. } => {
+                single(texture_port(&inputs.texture, key.1)).map(Instruction::Read)
+            }
+            Node::Posterize { inputs, levels, .. } => single(texture_port(&inputs.texture, key.1))
+                .map(|input| Instruction::Posterize(input, *levels)),
+            Node::OneMinus {
+                inputs,
+                invert_alpha,
+                ..
+            } => {
+                let input = &inputs.texture;
+                let mut port = texture_port(input, key.1);
+                let rgba = input
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.channel == Socket::RGBA);
+                port.invert = port.key.is_some() && (!rgba || key.1 != Socket::A || *invert_alpha);
+                single(port).map(Instruction::Read)
+            }
+            Node::Shape { settings, .. } => Some(Instruction::Mask((*settings).into())),
             Node::Image { .. } => unreachable!(),
         };
+        let Some(step) = step else { continue };
+        // Channel routing without inversion needs no per-pixel instruction.
+        if let Instruction::Read(Operand {
+            read,
+            invert: false,
+        }) = step
+        {
+            resolved.insert(key, read);
+            continue;
+        }
         resolved.insert(key, Read::Register(steps.len()));
         steps.push(step);
     }
@@ -307,31 +344,61 @@ fn compile<'a, const N: usize>(
     }
 }
 
-fn sampled_rasters<'a>(ports: &[Port<'a>], nodes: &Nodes<'a>) -> HashSet<Key<'a>> {
-    let mut required = HashSet::new();
+#[derive(Default)]
+struct Dependencies<'a> {
+    sampled: HashSet<Key<'a>>,
+    // A source is resized once at the output resolution. Keep its channels
+    // aligned if any path reads across the horizontal or vertical boundary.
+    images: HashMap<&'a str, [bool; 2]>,
+}
+
+// Trace the channels that are actually read. An unused input of Combine can
+// neither resize this output nor block it because its source file moved.
+fn dependencies<'a>(ports: &[Port<'a>], nodes: &Nodes<'a>) -> Dependencies<'a> {
+    let mut required = Dependencies::default();
     let mut visited = HashSet::new();
-    let mut stack: Vec<_> = ports.iter().filter_map(|port| port.key).collect();
-    while let Some(key) = stack.pop() {
-        if !visited.insert(key) {
+    let mut stack: Vec<_> = ports
+        .iter()
+        .filter_map(|port| port.key.map(|key| (key, [false; 2])))
+        .collect();
+    while let Some((key, repeat)) = stack.pop() {
+        if !visited.insert((key, repeat)) {
             continue;
         }
         match nodes[key.0] {
-            Node::Uv { inputs, .. } => {
+            Node::Image { path, .. } => {
+                let axes = required.images.entry(path.as_str()).or_default();
+                axes[0] |= repeat[0];
+                axes[1] |= repeat[1];
+            }
+            Node::Uv {
+                inputs, settings, ..
+            } => {
                 if let Some(source) = texture_key(&inputs.texture, key.1) {
                     if !matches!(nodes[source.0], Node::Image { .. }) {
-                        required.insert(source);
+                        required.sampled.insert(source);
                     }
-                    stack.push(source);
+                    let axes = match *settings {
+                        UvSettings::Transform(transform) => [!transform.clamp; 2],
+                        UvSettings::Radial { vertical, .. } => [!vertical, vertical],
+                    };
+                    stack.push((source, axes));
                 }
             }
-            Node::Posterize { inputs, .. } => stack.extend(texture_key(&inputs.texture, key.1)),
-            Node::OneMinus { inputs, invert_alpha, .. } => {
-                stack.extend(one_minus_port(&inputs.texture, key.1, *invert_alpha).key);
+            Node::Posterize { inputs, .. }
+            | Node::Split { inputs, .. }
+            | Node::OneMinus { inputs, .. } => {
+                stack.extend(texture_key(&inputs.texture, key.1).map(|next| (next, repeat)));
             }
-            node => stack.extend(
-                node.inputs()
-                    .filter_map(|input| input.source.as_ref().map(source_key)),
-            ),
+            Node::Combine { inputs, .. } => {
+                stack.extend(combined_port(inputs, key.1).key.map(|next| (next, repeat)))
+            }
+            node => stack.extend(node.inputs().filter_map(|input| {
+                input
+                    .source
+                    .as_ref()
+                    .map(|source| (source_key(source), repeat))
+            })),
         }
     }
     required
@@ -339,6 +406,7 @@ fn sampled_rasters<'a>(ports: &[Port<'a>], nodes: &Nodes<'a>) -> HashSet<Key<'a>
 
 struct PlaneCache<'a> {
     extent: Extent,
+    repeat: HashMap<&'a str, [bool; 2]>,
     reads_left: HashMap<Raster<'a>, usize>,
     planes: HashMap<Raster<'a>, Plane>,
 }
@@ -356,6 +424,7 @@ impl<'a> PlaneCache<'a> {
                         &image.planes[channel],
                         image.extent(),
                         self.extent,
+                        self.repeat[path],
                     )?);
                 }
                 let left = self.reads_left.get_mut(&key).expect("planned read");
@@ -370,32 +439,15 @@ impl<'a> PlaneCache<'a> {
     }
 }
 
-fn reachable<'a>(ordered: &[&'a Node], output: &'a Output) -> HashSet<&'a str> {
-    let mut used = HashSet::new();
-    for input in output.inputs.channels() {
-        if let Some(source) = &input.source {
-            used.insert(source.node_id.as_str());
-        }
-    }
-    for node in ordered.iter().rev() {
-        if !used.contains(node.id()) {
-            continue;
-        }
-        for input in node.inputs() {
-            if let Some(source) = &input.source {
-                used.insert(&source.node_id);
-            }
-        }
-    }
-    used
-}
-
 pub fn source_paths<'a>(ordered: &[&'a Node], output: &'a Output) -> Vec<&'a str> {
-    let used = reachable(ordered, output);
+    let nodes: Nodes<'_> = ordered.iter().map(|&node| (node.id(), node)).collect();
+    let used = dependencies(&output.inputs.channels().map(Port::from), &nodes);
     ordered
         .iter()
         .filter_map(move |node| match node {
-            Node::Image { id, path, .. } if used.contains(id.as_str()) => Some(path.as_str()),
+            Node::Image { path, .. } if used.images.contains_key(path.as_str()) => {
+                Some(path.as_str())
+            }
             _ => None,
         })
         .collect()
@@ -408,18 +460,13 @@ pub fn pack(
 ) -> Result<Packed> {
     output.export.validate()?;
     let ordered = project.ordered_nodes()?;
-    let used = reachable(&ordered, output);
+    let nodes: Nodes<'_> = ordered.iter().map(|&node| (node.id(), node)).collect();
+    let outputs = output.inputs.channels().map(Port::from);
+    let used = dependencies(&outputs, &nodes);
 
     let mut decoded = HashMap::new();
-    for &node in &ordered {
-        if !used.contains(node.id()) {
-            continue;
-        }
-        if let Node::Image { path, .. } = node {
-            if !decoded.contains_key(path.as_str()) {
-                decoded.insert(path.as_str(), load(path)?);
-            }
-        }
+    for &path in used.images.keys() {
+        decoded.insert(path, load(path)?);
     }
     let extent = match output.export.size {
         Size::Fixed(edge) => (edge, edge),
@@ -431,15 +478,12 @@ pub fn pack(
     };
     let count = image_io::count(extent)?;
 
-    let nodes: Nodes<'_> = ordered.iter().map(|&node| (node.id(), node)).collect();
-    let outputs = output.inputs.channels().map(Port::from);
-    let sampled = sampled_rasters(&outputs, &nodes);
     let mut ready = HashSet::new();
     let mut stages = Vec::new();
     for node in ordered {
         for channel in CHANNELS {
             let key = (node.id(), channel);
-            if sampled.contains(&key) {
+            if used.sampled.contains(&key) {
                 let port = Port {
                     key: Some(key),
                     fill: 0.0,
@@ -453,6 +497,7 @@ pub fn pack(
     let final_pass = compile(outputs, &nodes, &decoded, &ready);
     let mut cache = PlaneCache {
         extent,
+        repeat: used.images,
         reads_left: HashMap::new(),
         planes: HashMap::new(),
     };

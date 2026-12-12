@@ -3,6 +3,8 @@ import { operations, uvOperations } from './model';
 export const nodeCatalog = {
   image: { label: 'Image from file…', tone: 'image', key: 'KeyZ' },
   output: { label: 'Output', tone: 'output', key: 'KeyW' },
+  split: { label: 'Split Channels', tone: 'channels', key: 'KeyB', keywords: 'break separate extract unpack rgba mask' },
+  combine: { label: 'Combine Channels', tone: 'channels', key: 'KeyV', keywords: 'pack join merge compose append rgba' },
   radial: { label: uvOperations.radial, tone: 'radial', key: 'KeyC' },
   transform: { label: uvOperations.transform, tone: 'transform', key: 'KeyT' },
   shape: { label: 'Shapes', tone: 'mask', key: 'KeyQ', keywords: 'circle mask square line triangle diamond pentagon hexagon octagon polygon' },

@@ -14,7 +14,8 @@ export function edgesAtPin(nodes: Node[], pin: WirePin): string[] {
       const source = portInput(node, port).source;
       if (!source) return [];
       if (pin.direction === 'target') {
-        return pin.socket === port || (pin.socket === 'rgba' && node.kind === 'output') ? [edgeKey(node.id, port)] : [];
+        return pin.socket === port || (pin.socket === 'rgba' && (node.kind === 'output' || node.kind === 'combine'))
+          ? [edgeKey(node.id, port)] : [];
       }
       if (source.nodeId !== pin.nodeId) return [];
       const grouped = pin.socket === 'RGBA' ? channels.some((channel) => channel === source.channel) :

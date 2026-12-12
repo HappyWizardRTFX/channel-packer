@@ -2,7 +2,7 @@ import { ReactFlow, SelectionMode, useReactFlow } from '@xyflow/react';
 import type { Connection, EdgeChange, NodeChange, OnConnectEnd } from '@xyflow/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { basename, edgeKey, hasInputs, inputPorts, portInput, takesTexture } from '../state/model';
-import type { Port, Position, SourceSocket, TargetPort } from '../state/model';
+import type { Position, SourceSocket, TargetPort } from '../state/model';
 import { graphKeyLabel } from '../state/graphKeys';
 import type { GraphKeys } from '../state/graphKeys';
 import { nodeChoices } from '../state/nodeCatalog';
@@ -15,14 +15,19 @@ import type { Wire } from './ChannelEdge';
 import { ImageNode } from './ImageNode';
 import { MathNode } from './MathNode';
 import { OutputNode } from './OutputNode';
+import { CombineNode, SplitNode } from './ChannelNodes';
 import { OneMinusNode, PosterizeNode, ShapesNode, UvNode } from './SpatialNodes';
 import { NodeActions } from './types';
 import type { GraphFlowNode } from './types';
 import { useWireGestures } from './useWireGestures';
+import { edgesAtPin } from './wirePins';
 import { clipboardImage } from './clipboard';
 
 // React Flow reserves the type "output" for its built-in card styling.
-const nodeTypes = { image: ImageNode, 'packed-output': OutputNode, math: MathNode, uv: UvNode, shape: ShapesNode, posterize: PosterizeNode, oneMinus: OneMinusNode };
+const nodeTypes = {
+  image: ImageNode, 'packed-output': OutputNode, split: SplitNode, combine: CombineNode,
+  math: MathNode, uv: UvNode, shape: ShapesNode, posterize: PosterizeNode, oneMinus: OneMinusNode,
+};
 const edgeTypes = { channel: ChannelEdge };
 const asConnection = (connection: Connection) => ({
   source: connection.source, socket: connection.sourceHandle as SourceSocket,
@@ -59,18 +64,23 @@ export function GraphPanel({ externalDrag, graphKeys, onSettings, onImport, onPa
     id: node.id, type: node.kind === 'output' ? 'packed-output' : node.kind, position: live.get(node.id) ?? node.position,
     data: { node }, selected: selected.includes(node.id),
   })) as GraphFlowNode[], [graph.nodes, live, selected]);
-  const edges = useMemo(() => graph.nodes.flatMap((node): Wire[] => {
-    if (!hasInputs(node)) return [];
-    return inputPorts(node).flatMap((port) => {
-      const source = portInput(node, port).source;
-      const id = edgeKey(node.id, port);
-      return source ? [{
-        id, type: 'channel', source: source.nodeId, sourceHandle: source.channel,
-        target: node.id, targetHandle: port, selected: selectedEdges.includes(id),
-        data: { channel: node.kind === 'output' ? port.toUpperCase() : takesTexture(node) ? source.channel : 'Value' },
-      }] : [];
+  const edges = useMemo(() => {
+    const combined = new Set(graph.nodes.filter((node) => node.kind === 'combine').map((node) => node.id));
+    return graph.nodes.flatMap((node): Wire[] => {
+      if (!hasInputs(node)) return [];
+      return inputPorts(node).flatMap((port) => {
+        const source = portInput(node, port).source;
+        if (!source) return [];
+        const id = edgeKey(node.id, port);
+        const packed = node.kind === 'output' || node.kind === 'combine';
+        return [{
+          id, type: 'channel', source: source.nodeId, sourceHandle: combined.has(source.nodeId) ? 'RGBA' : source.channel,
+          target: node.id, targetHandle: port, selected: selectedEdges.includes(id),
+          data: { channel: packed ? port.toUpperCase() : takesTexture(node) ? source.channel : 'Value' },
+        }];
+      });
     });
-  }), [graph.nodes, selectedEdges]);
+  }, [graph.nodes, selectedEdges]);
 
   const openMenu = (point: Position) => {
     setMenu(point);
@@ -105,6 +115,8 @@ export function GraphPanel({ externalDrag, graphKeys, onSettings, onImport, onPa
     const store = useEditor.getState();
     if (id === 'image') onImport(position);
     else if (id === 'output') store.addOutput(position);
+    else if (id === 'split') store.addSplit(position);
+    else if (id === 'combine') store.addCombine(position);
     else if (id === 'shape') store.addShape(position);
     else if (id === 'posterize') store.addPosterize(position);
     else if (id === 'oneMinus') store.addOneMinus(position);
@@ -188,7 +200,11 @@ export function GraphPanel({ externalDrag, graphKeys, onSettings, onImport, onPa
     if (state.fromHandle?.type !== 'target' || state.isValid || state.toHandle) return;
     const point = 'changedTouches' in event ? event.changedTouches[0] : event;
     if (!point || !document.elementFromPoint(point.clientX, point.clientY)?.matches('.react-flow__pane')) return;
-    useEditor.getState().remove([], [edgeKey(state.fromHandle.nodeId, state.fromHandle.id as Port)]);
+    const store = useEditor.getState();
+    const edges = edgesAtPin(store.graph.nodes, {
+      nodeId: state.fromHandle.nodeId, socket: state.fromHandle.id ?? '', direction: 'target',
+    });
+    if (edges.length) store.remove([], edges);
   };
   const local = pane.current?.getBoundingClientRect();
   const menuHeight = 46 + nodeChoices.length * 32;

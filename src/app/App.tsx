@@ -10,17 +10,18 @@ import { ShortcutSettings } from '../components/ShortcutSettings';
 import type { Confirmation } from '../components/ConfirmDialog';
 import { GraphPanel } from '../graph/GraphPanel';
 import { PasteQueue } from '../graph/clipboard';
-import { exportFiles, exportPlan, imageFilter, importClipboardImage, inspectImage, message, openFolder, scanImages } from '../native';
+import { imageFilter, importClipboardImage, inspectImage, message, openFolder, scanImages } from '../native';
 import { Library } from '../panels/Library';
 import { Preview } from '../panels/Preview';
 import { ExportPanel } from '../panels/ExportPanel';
-import { basename, directory, projectFrom } from '../state/model';
-import type { Asset, OutputNode, Position } from '../state/model';
-import { defaultSettings, panels, readSettings, saveSettings } from '../state/settings';
-import type { Panel } from '../state/settings';
+import { basename, directory } from '../state/model';
+import type { Asset, Position } from '../state/model';
+import { panels, readSettings, saveSettings } from '../state/settings';
+import type { Panel, Settings } from '../state/settings';
 import type { GraphKeys } from '../state/graphKeys';
 import { useEditor } from '../state/store';
 import { useProjectActions, useSourceUpdates } from './projectActions';
+import { pickFolder, quickExport, rememberFolder } from './exportActions';
 
 const within = (selector: string, point: Position) => {
   const box = document.querySelector(selector)?.getBoundingClientRect();
@@ -31,10 +32,10 @@ const graphCenter = () => {
   return box ? { x: box.left + box.width * 0.4, y: box.top + box.height * 0.38 } : { x: 0, y: 0 };
 };
 
-export default function App() {
-  const [sizes, setSizes] = useState(defaultSettings);
-  const [showSettings, setShowSettings] = useState(false);
-  const [notice, setNotice] = useState('');
+export default function App({ initialSettings, settingsError }: { initialSettings: Settings; settingsError: string }) {
+  const [sizes, setSizes] = useState(initialSettings);
+  const [settingsDialog, setSettingsDialog] = useState<Settings | null>(null);
+  const [notice, setNotice] = useState(settingsError);
   const [exported, setExported] = useState<string[]>([]);
   const [projectSaved, setProjectSaved] = useState<{ path: string; copy: boolean } | null>(null);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
@@ -58,12 +59,11 @@ export default function App() {
   }
   const projects = useProjectActions(pastes, confirm, setNotice, (saved) => { setNotice(''); setProjectSaved(saved); });
   useSourceUpdates(setNotice);
-  useEffect(() => { void readSettings().then(setSizes).catch((err) => setNotice(message(err))); }, []);
 
-  const saveGraphKeys = (graphKeys: GraphKeys) => {
-    setSizes((previous) => ({ ...previous, graphKeys }));
-    setShowSettings(false);
-    void saveSettings({ graphKeys }).catch((err) => setNotice(message(err)));
+  const savePreferences = (graphKeys: GraphKeys, skipOverwrite: boolean) => {
+    setSizes((previous) => ({ ...previous, graphKeys, skipOverwrite }));
+    setSettingsDialog(null);
+    void saveSettings({ graphKeys, skipOverwrite }).catch((err) => setNotice(message(err)));
   };
 
   const split = (key: Panel) => ({
@@ -140,39 +140,15 @@ export default function App() {
     } catch (err) { setNotice(message(err)); }
   }
 
-  async function pickFolder(node: OutputNode, copy: boolean) {
-    try {
-      const settings = await readSettings();
-      const key = copy ? 'copyDir' : 'saveDir';
-      const last = copy ? 'lastCopyDir' : 'lastSaveDir';
-      const folder = await open({ directory: true, defaultPath: node.export[key] || settings[last] || undefined });
-      if (!folder) return;
-      useEditor.getState().patchOutput(node.id, (current) => ({ ...current, export: { ...current.export, [key]: folder } }));
-      await saveSettings({ [last]: folder });
-    } catch (err) { setNotice(message(err)); }
-  }
-
-  async function runExport(id?: string, all = false) {
+  async function runExport(all = false) {
     if (exportPending.current) return;
     exportPending.current = true;
     setExporting(true);
     setNotice('');
     setExported([]);
+    setProjectSaved(null);
     try {
-      const { graph, view, active } = useEditor.getState();
-      const project = projectFrom(graph, view);
-      const ids = all ? project.outputs.map((output) => output.id) : project.outputs.filter((o) => o.id === (id ?? active)).map((o) => o.id);
-      const plan = await exportPlan(project, ids);
-      const settings = await readSettings();
-      if (plan.existing.length && !settings.skipOverwrite) {
-        const answer = await confirm({
-          title: plan.existing.length === 1 ? 'Overwrite ' + basename(plan.existing[0]) + '?' : 'Overwrite ' + plan.existing.length + ' files?',
-          body: plan.existing.join('\n'), confirm: 'Overwrite', remember: true,
-        });
-        if (!answer.approved) return;
-        if (answer.remember) await saveSettings({ skipOverwrite: true });
-      }
-      const reports = await exportFiles(project, ids, plan.existing, settings.skipOverwrite);
+      const reports = await quickExport(all, confirm);
       setExported(reports.filter((report) => !report.error).map((report) => report.path));
       const failures = reports.filter((report) => report.error);
       if (failures.length) setNotice(failures.map((report) => basename(report.path) + ' · ' + report.error).join('\n'));
@@ -185,7 +161,7 @@ export default function App() {
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.altKey || confirmationPending.current || document.querySelector('dialog[open]')) return;
-      const key = event.key.toLowerCase();
+      const key = event.code === 'KeyE' ? 'e' : event.key.toLowerCase();
       const control = event.ctrlKey || event.metaKey;
       const editing = (event.target as HTMLElement | null)?.closest('input, textarea, select, [contenteditable=true]');
       if (control && ['n', 's', 'o', 'e'].includes(key)) {
@@ -196,7 +172,7 @@ export default function App() {
         if (key === 'n') void projects.newFile();
         if (key === 's') void projects.saveFile();
         if (key === 'o') void projects.openFile();
-        if (key === 'e') void runExport(undefined, event.shiftKey);
+        if (key === 'e') void runExport(event.shiftKey);
       } else if (!editing) {
         const store = useEditor.getState();
         if (control && (key === 'z' || key === 'y')) {
@@ -242,7 +218,8 @@ export default function App() {
         if (within('.graph-canvas', point)) useEditor.getState().addLibraryNode(path, flow.screenToFlowPosition(point));
       }} />
     <Splitter axis="x" label="Resize library panel" {...split('library')} />
-    <GraphPanel externalDrag={dropTarget === 'graph'} graphKeys={sizes.graphKeys} onSettings={() => setShowSettings(true)}
+    <GraphPanel externalDrag={dropTarget === 'graph'} graphKeys={sizes.graphKeys}
+      onSettings={() => void readSettings().then(setSettingsDialog).catch((err) => setNotice(message(err)))}
       onImport={(pos) => void browseImages(pos)} onPasteImage={pasteImage}
       onRelink={(id) => void relink(id)} onNew={() => void projects.newFile()} onOpen={() => void projects.openFile()}
       onSave={() => void projects.saveFile()} onSaveCopy={() => void projects.saveCopy()}
@@ -251,7 +228,10 @@ export default function App() {
     <aside className="inspector" style={{ width: sizes.inspector }}>
       <Preview height={sizes.preview} />
       <Splitter axis="y" label="Resize preview and export" {...split('preview')} />
-      <ExportPanel exporting={exporting} onExport={(id) => void runExport(id)} onFolder={(node, copy) => void pickFolder(node, copy)} />
+      <ExportPanel exporting={exporting} onExport={(all) => void runExport(all)}
+        onAdd={() => useEditor.getState().addOutput(flow.screenToFlowPosition(graphCenter()))}
+        onFolder={(node, copy) => void pickFolder([node], copy).catch((err) => setNotice(message(err)))}
+        onDefault={(folder) => void rememberFolder(folder).catch((err) => setNotice(message(err)))} />
     </aside>
     {(notice || exported.length > 0 || projectSaved) && <div className={'toast' + (notice ? ' warning' : '')} role="status">
       {notice && <Icon name="warning" />}
@@ -266,7 +246,8 @@ export default function App() {
       </div>
       <button className="btn toast-close" aria-label="Dismiss" onClick={() => { setNotice(''); setExported([]); setProjectSaved(null); }}><Icon name="close" /></button>
     </div>}
-    {showSettings && <ShortcutSettings initial={sizes.graphKeys} onSave={saveGraphKeys} onCancel={() => setShowSettings(false)} />}
+    {settingsDialog && <ShortcutSettings initial={settingsDialog.graphKeys} skipOverwrite={settingsDialog.skipOverwrite}
+      onSave={savePreferences} onCancel={() => setSettingsDialog(null)} />}
     {confirmation && <ConfirmDialog options={confirmation} />}
   </div>;
 }

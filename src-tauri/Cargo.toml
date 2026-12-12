@@ -1,6 +1,6 @@
 [package]
 name = "channel-packer"
-version = "0.2.4"
+version = "0.3.0"
 description = "A desktop texture channel packer"
 edition = "2021"
 default-run = "channel-packer"

@@ -11,7 +11,7 @@ import { useEditor } from '../state/store';
 import type { Confirmation } from '../components/ConfirmDialog';
 import type { PasteQueue } from '../graph/clipboard';
 
-type Confirm = (options: Omit<Confirmation, 'onClose'>) => Promise<{ approved: boolean; remember: boolean }>;
+export type Confirm = (options: Omit<Confirmation, 'onClose'>) => Promise<{ approved: boolean; remember: boolean }>;
 
 function commitFocusedField() {
   const field = document.activeElement;

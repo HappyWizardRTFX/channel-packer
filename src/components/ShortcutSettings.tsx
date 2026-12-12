@@ -9,17 +9,18 @@ const actions = [
   { id: 'cut', label: 'Cut wires', gesture: '+ left drag', other: 'disconnect' },
 ] as const;
 
-export function ShortcutSettings({ initial, onSave, onCancel }: {
-  initial: GraphKeys; onSave: (keys: GraphKeys) => void; onCancel: () => void;
+export function ShortcutSettings({ initial, skipOverwrite, onSave, onCancel }: {
+  initial: GraphKeys; skipOverwrite: boolean; onSave: (keys: GraphKeys, skipOverwrite: boolean) => void; onCancel: () => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const title = useId();
   const [draft, setDraft] = useState(initial);
+  const [askBeforeOverwrite, setAskBeforeOverwrite] = useState(!skipOverwrite);
   useLayoutEffect(() => { ref.current?.showModal(); }, []);
 
   return <dialog ref={ref} className="confirm-dialog shortcuts-dialog" aria-labelledby={title}
     onCancel={(event) => { event.preventDefault(); onCancel(); }}>
-    <form onSubmit={(event) => { event.preventDefault(); onSave(draft); }}>
+    <form onSubmit={(event) => { event.preventDefault(); onSave(draft, !askBeforeOverwrite); }}>
       <h2 id={title}>Graph shortcuts</h2>
       <div className="shortcut-list">
         {actions.map(({ id, label, gesture, other }) => <label key={id} className="shortcut-row">
@@ -47,8 +48,12 @@ export function ShortcutSettings({ initial, onSave, onCancel }: {
           </select>
         </label>)}
       </div>
+      <label className="check-field" title="Replacing an imported source always requires confirmation.">
+        <input type="checkbox" checked={askBeforeOverwrite} onChange={(event) => setAskBeforeOverwrite(event.currentTarget.checked)} />
+        Ask before replacing exported files
+      </label>
       <div className="confirm-actions shortcut-actions">
-        <button type="button" className="btn" onClick={() => setDraft(defaultGraphKeys)}>Defaults</button>
+        <button type="button" className="btn" onClick={() => { setDraft(defaultGraphKeys); setAskBeforeOverwrite(true); }}>Defaults</button>
         <span className="fill-space" />
         <button type="button" className="btn" onClick={onCancel}>Cancel</button>
         <button type="submit" className="btn primary">Save</button>

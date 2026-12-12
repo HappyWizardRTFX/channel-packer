@@ -32,11 +32,18 @@ export function normalizeGraphKeys(value: unknown): GraphKeys {
   const preferredCut = saved.cut && graphKeyOptions.includes(saved.cut) ? saved.cut : defaultGraphKeys.cut;
   const cut = preferredCut !== disconnect ? preferredCut :
     preferredCut === defaultGraphKeys.cut ? defaultGraphKeys.disconnect : defaultGraphKeys.cut;
+  // Give existing custom bindings priority over defaults introduced by an update.
+  const assigned = new Map<NodeAction, string>();
   const used = new Set<string>();
-  const entries = nodeChoices.map(({ id, key }) => {
+  for (const { id } of nodeChoices) {
     const requested = saved.create?.[id] ?? (id === 'shape' ? saved.create?.circle : undefined);
-    const binding = requested === '' || (requested && nodeKeyOptions.includes(requested)) ? requested : key;
-    const available = !used.has(binding) ? binding : !used.has(key) ? key : '';
+    if (requested === '' || (requested && nodeKeyOptions.includes(requested) && !used.has(requested))) {
+      assigned.set(id, requested);
+      if (requested) used.add(requested);
+    }
+  }
+  const entries = nodeChoices.map(({ id, key }) => {
+    const available = assigned.get(id) ?? (used.has(key) ? '' : key);
     if (available) used.add(available);
     return [id, available] as const;
   });

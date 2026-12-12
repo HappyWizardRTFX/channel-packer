@@ -1,6 +1,6 @@
 import fragment from './composite.frag?raw';
 import vertex from './fullscreen.vert?raw';
-import { channels, extentFor, freshInput, inputPorts, isBundle, operations, pathKey, portInput, takesTexture } from '../state/model';
+import { channelPort, channels, extentFor, freshInput, inputPorts, isBundle, operations, outputFill, pathKey, portInput, takesTexture } from '../state/model';
 import type { Asset, Extent, Input, Node, TransformSettings, ViewMode } from '../state/model';
 
 type AssetMap = Record<string, Asset>;
@@ -23,6 +23,7 @@ type PreviewStep = {
   maskBox?: boolean;
   maskLineAxis?: number;
   toggle?: boolean;
+  seamless?: boolean;
   transform?: [number, number, number, number];
 };
 
@@ -33,7 +34,9 @@ const fromSocket = (nodeId: string, channel: NonNullable<Input['source']>['chann
 function transformUniform(settings: TransformSettings): NonNullable<PreviewStep['transform']> {
   const turn = Math.fround(settings.rotation) % 360;
   const angle = turn < 0 ? Math.fround(turn + 360) : turn;
-  const offset: [number, number] = [Math.fround(settings.offsetX) / 100, Math.fround(settings.offsetY) / 100];
+  const periodic = !settings.clamp && Math.fround(settings.percent) === 100 && (angle === 0 || angle === 360);
+  const phase = (value: number) => (periodic ? Math.fround(value) % 100 : Math.fround(value)) / 100 || 0;
+  const offset: [number, number] = [phase(settings.offsetX), phase(settings.offsetY)];
   if (angle === 0 || angle === 360) return [1, 0, ...offset];
   if (angle === 90) return [0, 1, ...offset];
   if (angle === 180) return [-1, 0, ...offset];
@@ -44,9 +47,15 @@ function transformUniform(settings: TransformSettings): NonNullable<PreviewStep[
 
 export function previewPlan(node: Node, nodes: Node[]) {
   const sources = new Map(nodes.map((item) => [item.id, item]));
-  const result: PreviewInput[] = node.kind === 'output' ? inputPorts(node).map((port) => portInput(node, port))
-    : (node.kind === 'shape' || node.kind === 'math') ? channels.map(() => fromSocket(node.id, 'Value'))
-      : channels.map((channel) => fromSocket(node.id, channel));
+  const result: PreviewInput[] = channels.map((channel) => {
+    if (node.kind === 'output') return node.inputs[channelPort(channel)];
+    if (node.kind === 'shape' || node.kind === 'math') return fromSocket(node.id, 'Value');
+    if (node.kind === 'split') {
+      if (node.channels.length === 1) return fromSocket(node.id, node.channels[0]);
+      if (!node.channels.includes(channel)) return freshInput(outputFill(channelPort(channel)));
+    }
+    return fromSocket(node.id, channel);
+  });
   const order: PreviewStep[] = [];
   const completed = new Set<string>();
   const visiting = new Set<string>();
@@ -61,6 +70,9 @@ export function previewPlan(node: Node, nodes: Node[]) {
     }
     if (item.kind === 'math') {
       return { key, operation: operations[item.op].shader, inputs: inputPorts(item).map((port) => portInput(item, port)) };
+    }
+    if (item.kind === 'combine' && !isBundle(source.channel) && source.channel !== 'Value') {
+      return { key, operation: COPY, inputs: [item.inputs[channelPort(source.channel)]] };
     }
     if (item.kind === 'shape') {
       const x = item.sizeX / 100;
@@ -78,12 +90,11 @@ export function previewPlan(node: Node, nodes: Node[]) {
     if (takesTexture(item)) {
       const texture = item.inputs.texture.source;
       const channel = isBundle(texture?.channel) ? source.channel : texture?.channel;
-      const binding: PreviewInput = texture && channel ? fromSocket(texture.nodeId, channel) : freshInput(0);
+      const opaque = texture?.channel === 'RGB' && source.channel === 'A';
+      const binding: PreviewInput = opaque ? freshInput(1) : texture && channel ? fromSocket(texture.nodeId, channel) : freshInput(0);
+      if (item.kind === 'split') return { key, operation: COPY, inputs: [binding] };
       if (item.kind === 'oneMinus') {
-        if (texture?.channel === 'RGB' && source.channel === 'A') {
-          return { key, operation: COPY, inputs: [freshInput(1)] };
-        }
-        binding.invert = !!texture && (texture.channel !== 'RGBA' || source.channel !== 'A' || item.invertAlpha);
+        binding.invert = !opaque && !!texture && (texture.channel !== 'RGBA' || source.channel !== 'A' || item.invertAlpha);
         return { key, operation: COPY, inputs: [binding] };
       }
       if (item.kind === 'posterize') {
@@ -93,7 +104,8 @@ export function previewPlan(node: Node, nodes: Node[]) {
       if (item.settings.op === 'transform') {
         return {
           key, operation: TRANSFORM, inputs: [binding], parameter: Math.fround(item.settings.percent) / 100,
-          toggle: item.settings.clamp, transform: transformUniform(item.settings),
+          toggle: item.settings.clamp, seamless: !item.settings.clamp && item.settings.seamless,
+          transform: transformUniform(item.settings),
         };
       }
       return {
@@ -123,7 +135,26 @@ export function previewPlan(node: Node, nodes: Node[]) {
     stack.push({ step, finish: true });
     stack.push(...require(step.inputs).reverse());
   }
-  return { sources, result, order, refs };
+  // Match the exporter's edge handling when an input image is resampled to
+  // the graph grid. Propagate each UV lookup through pointwise operations.
+  const repeat = new Map<string, [boolean, boolean]>();
+  const required = new Map<string, [boolean, boolean]>();
+  for (let i = order.length - 1; i >= 0; i--) {
+    const step = order[i];
+    const axes = step.operation === TRANSFORM ? [!step.toggle, !step.toggle] :
+      step.operation === RADIAL ? [!step.toggle, !!step.toggle] : required.get(step.key);
+    if (!axes || (!axes[0] && !axes[1])) continue;
+    for (const { source } of step.inputs) {
+      if (!source) continue;
+      const upstream = sources.get(source.nodeId);
+      const image = upstream?.kind === 'image';
+      const map = image ? repeat : required;
+      const key = image ? pathKey(upstream.path) : sampleKey(source);
+      const previous = map.get(key);
+      map.set(key, [axes[0] || !!previous?.[0], axes[1] || !!previous?.[1]]);
+    }
+  }
+  return { sources, result, order, refs, repeat };
 }
 
 export const viewModes: ViewMode[] = ['RGBA', 'RGB', ...channels];
@@ -180,7 +211,7 @@ class Renderer {
       gl.uniform1i(gl.getUniformLocation(program, 'image' + n), n);
       gl.uniform1i(gl.getUniformLocation(program, 'number' + n), n + 4);
     }
-    const names = ['channel', 'inverted', 'fill', 'rangeLow', 'rangeHigh', 'operation', 'parameter', 'toggle', 'mask', 'maskBox', 'maskLineAxis', 'aspect', 'transform', 'viewMode', 'storedPremultiplied', 'opaqueOutput', 'displayScale', 'nearest', 'discrete'];
+    const names = ['channel', 'inverted', 'fill', 'rangeLow', 'rangeHigh', 'operation', 'parameter', 'toggle', 'seamless', 'mask', 'maskBox', 'maskLineAxis', 'aspect', 'transform', 'viewMode', 'storedPremultiplied', 'opaqueOutput', 'displayScale', 'nearest', 'discrete', 'tiled'];
     return { program, uniforms: Object.fromEntries(names.map((name) => [name, gl.getUniformLocation(program, name)])) };
   }
 
@@ -206,10 +237,10 @@ class Renderer {
     return result;
   }
 
-  render(destination: HTMLCanvasElement, node: Node, nodes: Node[], assets: AssetMap, mode: ViewMode, zoom: number) {
+  render(destination: HTMLCanvasElement, node: Node, nodes: Node[], assets: AssetMap, mode: ViewMode, zoom: number, tiled = false) {
     const gl = this.gl;
     if (gl.isContextLost()) throw new Error('WebGL context lost. Waiting for recovery.');
-    const { order, result, refs, sources } = previewPlan(node, nodes);
+    const { order, result, refs, sources, repeat } = previewPlan(node, nodes);
     const extent = extentFor(node, nodes, assets);
     const max = Math.max(...extent);
     const display = Math.min(1024, Math.max(1, Math.round(destination.clientWidth * (window.devicePixelRatio || 1))));
@@ -247,6 +278,10 @@ class Renderer {
         const filter = nearest ? gl.NEAREST : gl.LINEAR;
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+        const axes = source?.kind === 'image' ? repeat.get(pathKey(source.path)) : undefined;
+        const grid = tiled && pass === this.display;
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, grid || axes?.[0] ? gl.REPEAT : gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, grid || axes?.[1] ? gl.REPEAT : gl.CLAMP_TO_EDGE);
         gl.activeTexture(gl.TEXTURE4 + n);
         gl.bindTexture(gl.TEXTURE_2D, number);
         invert[n] = input?.invert ? 1 : 0;
@@ -283,6 +318,7 @@ class Renderer {
         gl.uniform1i(uniforms.operation, item.operation);
         gl.uniform1f(uniforms.parameter, item.parameter ?? 0);
         gl.uniform1i(uniforms.toggle, item.toggle ? 1 : 0);
+        gl.uniform1i(uniforms.seamless, item.seamless ? 1 : 0);
         if (item.mask) {
           gl.uniform4f(uniforms.mask, ...item.mask);
           gl.uniform1i(uniforms.maskBox, item.maskBox ? 1 : 0);
@@ -307,16 +343,18 @@ class Renderer {
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, display, display);
-      const nearest = display * zoom > max;
+      const nearest = display * zoom > max * (tiled ? 3 : 1);
       bind(result, this.display, nearest);
       const scalar = node.kind === 'math' || node.kind === 'shape' ||
-        (node.kind === 'oneMinus' && node.inputs.texture.source && !isBundle(node.inputs.texture.source.channel));
+        (node.kind === 'split' && node.channels.length === 1) ||
+        (takesTexture(node) && node.inputs.texture.source && !isBundle(node.inputs.texture.source.channel));
       const displayMode = scalar && mode === 'RGBA' ? 'RGB' : mode;
       gl.uniform1i(this.display.uniforms.viewMode, viewModes.indexOf(displayMode));
       const output = node.kind === 'output' ? node.export : undefined;
       gl.uniform1i(this.display.uniforms.storedPremultiplied, output?.straightAlpha === false ? 1 : 0);
       gl.uniform1i(this.display.uniforms.opaqueOutput, output?.format === 'jpg' ? 1 : 0);
       gl.uniform1i(this.display.uniforms.nearest, nearest ? 1 : 0);
+      gl.uniform1i(this.display.uniforms.tiled, tiled ? 1 : 0);
       gl.uniform2f(this.display.uniforms.displayScale, zoom * extent[0] / max, zoom * extent[1] / max);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 

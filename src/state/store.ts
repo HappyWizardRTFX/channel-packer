@@ -1,10 +1,11 @@
 import { create } from 'zustand';
 import {
-  channels, defaultRadial, defaultShape, defaultTransform, defaultViewport, directory, edgeKey, freshInput, hasInputs, inputPorts, join,
-  mathFill, outputFill, outputPorts, pathKey, polygonCorners, portInput, posterizeLevels, radialTwistMax, shapeAxisMax, shapeForms, takesTexture, upstream,
+  channelInputs, channelPorts, channels, defaultRadial, defaultShape, defaultTransform, defaultViewport, directory, edgeKey,
+  freshInput, hasInputs, inputPorts, isBundle, join, mathFill, outputFill, outputPorts, pathKey, polygonCorners, portInput,
+  posterizeLevels, radialTwistMax, shapeAxisMax, shapeForms, takesTexture, upstream,
 } from './model';
 import type {
-  Asset, Graph, ImageNode, Input, InputNode, MathNode, MathOp, Node, OutputNode, OutputPort, Port, Position, Project,
+  Asset, Channel, Graph, ImageNode, Input, InputNode, MathNode, MathOp, Node, OutputNode, OutputPort, Port, Position, Project,
   ShapeSettings, SourceSocket, TargetPort, UvEdit, UvNode, UvOp, UvSettings, ViewMode, Viewport,
 } from './model';
 
@@ -20,6 +21,8 @@ interface Editor extends History {
   selected: string[];
   edges: string[];
   active: string | null;
+  exportId: string | null;
+  defaultSaveDir: string;
   previewId: string | null;
   pinned: string | null;
   mode: ViewMode;
@@ -30,6 +33,7 @@ interface Editor extends History {
   select: (nodes: string[], edges?: string[]) => void;
   togglePreviewPin: (id?: string) => void;
   setMode: (mode: ViewMode) => void;
+  setDefaultSaveDir: (folder: string) => void;
   putAsset: (path: string, asset: Asset) => void;
   addImages: (paths: { path: string; asset: Asset }[], position?: Position) => void;
   addLibraryNode: (path: string, position: Position) => void;
@@ -39,6 +43,9 @@ interface Editor extends History {
   addShape: (position: Position) => void;
   addPosterize: (position: Position) => void;
   addOneMinus: (position: Position) => void;
+  addSplit: (position: Position) => void;
+  addCombine: (position: Position) => void;
+  setChannels: (id: string, enabled: readonly Channel[]) => void;
   setOneMinusAlpha: (id: string, value: boolean) => void;
   patchPosterize: (id: string, levels: number, gesture?: symbol) => void;
   patchUv: (id: string, change: UvEdit, gesture?: symbol) => void;
@@ -55,17 +62,24 @@ interface Editor extends History {
 
 const LIMIT = 150;
 
-function makeOutput(position: Position, name: string): OutputNode {
+function makeOutput(position: Position, name: string, saveDir: string): OutputNode {
   return {
     id: crypto.randomUUID(), kind: 'output', name, position,
-    inputs: { r: freshInput(outputFill('r')), g: freshInput(outputFill('g')), b: freshInput(outputFill('b')), a: freshInput(outputFill('a')) },
+    inputs: channelInputs(),
     export: { format: 'png', size: 'source', bitDepth: 8, jpgQuality: 95, straightAlpha: true,
-      saveDir: '', alsoCopy: false, copyDir: '' },
+      saveDir, alsoCopy: false, copyDir: '' },
   };
 }
 
-function starterGraph(): Graph {
-  return { nodes: [makeOutput({ x: 240, y: 120 }, 'Packed')], library: [] };
+function starterGraph(saveDir: string): Graph {
+  return { nodes: [makeOutput({ x: 240, y: 120 }, 'Packed', saveDir)], library: [] };
+}
+
+function exportTarget(nodes: Node[], active: string | null, retained?: string | null) {
+  const outputs = nodes.filter((node) => node.kind === 'output');
+  return outputs.find((node) => node.id === active)?.id
+    ?? outputs.find((node) => node.id === retained)?.id
+    ?? outputs[0]?.id ?? null;
 }
 
 function previewTarget(nodes: Node[], active: string | null, retained: string | null = null) {
@@ -79,12 +93,20 @@ function projectState(graph: Graph, path: string | null, view: Viewport, generat
   return {
     graph, saved: graph, path, generation, view, past: [], future: [], assets: {},
     selected: active ? [active] : [], active, edges: [], previewId: previewTarget(graph.nodes, active),
-    pinned: null, mode: 'RGBA' as const,
+    exportId: exportTarget(graph.nodes, active), pinned: null, mode: 'RGBA' as const,
   };
 }
 
 function withInput(node: InputNode, port: Port, input: Input): InputNode {
   return { ...node, inputs: { ...node.inputs, [port]: input } } as InputNode;
+}
+
+function disconnectInputs(node: InputNode, matches: (port: Port, source: NonNullable<Input['source']>) => boolean) {
+  return inputPorts(node).reduce((next, port) => {
+    const input = portInput(next, port);
+    return input.source && matches(port, input.source)
+      ? withInput(next, port, { ...input, source: null, invert: false }) : next;
+  }, node);
 }
 
 function withDefaultFolders(graph: Graph): Graph {
@@ -103,12 +125,19 @@ export function canConnect(nodes: Node[], sourceId: string, socket: SourceSocket
   const source = nodes.find((node) => node.id === sourceId);
   const target = nodes.find((node) => node.id === targetId);
   if (!source || !target || !hasInputs(target) || source.kind === 'output' || source === target) return false;
-  if (port === 'rgba' ? target.kind !== 'output' || (socket !== 'RGBA' && socket !== 'RGB') : !inputPorts(target).includes(port)) return false;
-  if (socket === 'RGB') return source.kind === 'image' && (target.kind === 'oneMinus' || target.kind === 'math' || (target.kind === 'output' && port !== 'a'));
-  const texture = source.kind === 'image' || takesTexture(source);
-  if (socket === 'RGBA') {
-    if (!texture) return false;
-  } else if (texture ? !channels.some((channel) => channel === socket) : socket !== 'Value') return false;
+  const packed = target.kind === 'output' || target.kind === 'combine';
+  if (port === 'rgba') {
+    if (!packed || !isBundle(socket)) return false;
+    if (socket === 'RGB' && channelPorts(target).every((input) => input === 'a')) return false;
+  } else if (!inputPorts(target).includes(port)) return false;
+  if (socket === 'RGB' && (source.kind !== 'image' || (packed && port === 'a'))) return false;
+  if (source.kind === 'combine') {
+    if (socket !== 'RGBA') return false;
+  } else if (source.kind === 'split') {
+    if (!source.channels.some((channel) => channel === socket)) return false;
+  } else if (source.kind === 'image' || takesTexture(source)) {
+    if (!isBundle(socket) && !channels.some((channel) => channel === socket)) return false;
+  } else if (socket !== 'Value') return false;
   if (!hasInputs(source)) return true;
   const byId = new Map(nodes.map((node) => [node.id, node]));
   const visited = new Set<string>();
@@ -136,6 +165,7 @@ function keptSelection(state: Editor, graph: Graph, select?: string) {
     inputPorts(node).filter((port) => portInput(node, port).source).map((port) => edgeKey(node.id, port))));
   return {
     selected, active, previewId: previewTarget(graph.nodes, active, state.previewId),
+    exportId: exportTarget(graph.nodes, active, state.exportId),
     pinned: state.pinned && ids.has(state.pinned) ? state.pinned : null,
     edges: select ? [] : state.edges.filter((edge) => liveEdges.has(edge)),
   };
@@ -166,8 +196,10 @@ export const useEditor = create<Editor>((set, get) => {
   };
 
   return {
-    ...projectState(starterGraph(), null, defaultViewport, 0),
-    newProject: () => set(projectState(starterGraph(), null, defaultViewport, get().generation + 1)),
+    ...projectState(starterGraph(''), null, defaultViewport, 0),
+    defaultSaveDir: '',
+    setDefaultSaveDir: (defaultSaveDir) => set({ defaultSaveDir }),
+    newProject: () => set(projectState(starterGraph(get().defaultSaveDir), null, defaultViewport, get().generation + 1)),
     replace: (project, path) => {
       const nodes = [...project.nodes, ...project.outputs];
       const library = [...new Map([...(project.library ?? []), ...project.nodes.filter((n) => n.kind === 'image').map((n) => n.path)]
@@ -178,7 +210,8 @@ export const useEditor = create<Editor>((set, get) => {
     setView: (view) => set({ view }),
     select: (selected, edges) => set((state) => {
       const active = selected.at(-1) ?? null;
-      return { selected, edges: edges ?? state.edges, active, previewId: previewTarget(state.graph.nodes, active, state.previewId) };
+      return { selected, edges: edges ?? state.edges, active, previewId: previewTarget(state.graph.nodes, active, state.previewId),
+        exportId: exportTarget(state.graph.nodes, active, state.exportId) };
     }),
     togglePreviewPin: (id) => set((state) => {
       const target = id ?? state.pinned ?? state.previewId;
@@ -226,11 +259,11 @@ export const useEditor = create<Editor>((set, get) => {
     addOutput: (position) => {
       const { graph } = get();
       const base = 'Packed';
-      const names = new Set(graph.nodes.flatMap((node) => node.kind === 'output' ? [node.name] : []));
+      const names = new Set(graph.nodes.flatMap((node) => node.kind === 'output' ? [node.name.toLowerCase()] : []));
       let name = base;
       let suffix = 2;
-      while (names.has(name)) name = base + '_' + suffix++;
-      const output = makeOutput(position, name);
+      while (names.has(name.toLowerCase())) name = base + '_' + suffix++;
+      const output = makeOutput(position, name, get().defaultSaveDir);
       commit({ ...graph, nodes: [...graph.nodes, output] }, output.id);
     },
     addMath: (op, position) => {
@@ -250,6 +283,34 @@ export const useEditor = create<Editor>((set, get) => {
     addOneMinus: (position) => addNode({
       id: id(), kind: 'oneMinus', position, invertAlpha: false, inputs: { texture: freshInput(0) },
     }),
+    addSplit: (position) => addNode({
+      id: id(), kind: 'split', position, inputs: { texture: freshInput(0) }, channels: [...channels],
+    }),
+    addCombine: (position) => addNode({
+      id: id(), kind: 'combine', position, inputs: channelInputs(), channels: [...channels],
+    }),
+    setChannels: (id, enabled) => {
+      const { graph } = get();
+      const target = graph.nodes.find((node) => node.id === id);
+      if (target?.kind !== 'split' && target?.kind !== 'combine') return;
+      const selected = channels.filter((channel) => enabled.includes(channel));
+      if (!selected.length || selected.join('') === target.channels.join('')) return;
+      const nodes = graph.nodes.map((node): Node => {
+        if (node.id === id && (node.kind === 'split' || node.kind === 'combine')) {
+          if (node.kind === 'split') return { ...node, channels: selected };
+          const inputs = { ...node.inputs };
+          outputPorts.forEach((port, index) => {
+            if (!selected.includes(channels[index])) inputs[port] = freshInput(outputFill(port));
+          });
+          return { ...node, channels: selected, inputs };
+        }
+        if (target.kind !== 'split' || !hasInputs(node)) return node;
+        // All links on a hidden pin leave and return with the same undo step.
+        return disconnectInputs(node, (_port, source) =>
+          source.nodeId === id && !selected.some((channel) => channel === source.channel));
+      });
+      commit({ ...graph, nodes });
+    },
     setOneMinusAlpha: (id, value) => {
       const { graph } = get();
       const nodes = graph.nodes.map((node) => node.id === id && node.kind === 'oneMinus' && node.invertAlpha !== value
@@ -309,19 +370,19 @@ export const useEditor = create<Editor>((set, get) => {
       if (!canConnect(graph.nodes, source, socket, target, port)) return false;
       const nodes = graph.nodes.map((node) => {
         if (node.id !== target || !hasInputs(node)) return node;
-        if (node.kind === 'output' && port === 'rgba' && (socket === 'RGB' || socket === 'RGBA')) {
-          const ports: readonly OutputPort[] = socket === 'RGB' ? outputPorts.slice(0, 3) : outputPorts;
-          return ports.reduce<InputNode>((next, input, index) => {
+        if ((node.kind === 'output' || node.kind === 'combine') && port === 'rgba') {
+          return channelPorts(node).reduce<InputNode>((next, input) => {
+            if (socket === 'RGB' && input === 'a') return next;
             const previous = portInput(next, input);
-            const channel = channels[index];
+            const channel = channels[outputPorts.indexOf(input)];
             if (previous.source?.nodeId === source && previous.source.channel === channel) return next;
             return withInput(next, input, { ...previous, source: { nodeId: source, channel } });
           }, node);
         }
         if (port === 'rgba') return node;
-        const bundled = socket === 'RGB' || socket === 'RGBA';
+        const bundled = isBundle(socket);
         const channel = bundled && node.kind === 'math' ? 'R' :
-          bundled && node.kind === 'output' ? channels[outputPorts.indexOf(port as OutputPort)] : socket;
+          bundled && (node.kind === 'output' || node.kind === 'combine') ? channels[outputPorts.indexOf(port as OutputPort)] : socket;
         const previous = portInput(node, port);
         if (previous.source?.nodeId === source && previous.source.channel === channel) return node;
         return withInput(node, port, { ...previous, source: { nodeId: source, channel } });
@@ -336,7 +397,7 @@ export const useEditor = create<Editor>((set, get) => {
         const previous = portInput(node, port);
         const next = { ...previous, ...patch };
         if (!Number.isFinite(next.fill) || Math.abs(next.fill) > 3.402823466e38 ||
-          (node.kind === 'output' && (next.fill < 0 || next.fill > 1))) return node;
+          ((node.kind === 'output' || node.kind === 'combine') && (next.fill < 0 || next.fill > 1))) return node;
         if (next.fill === previous.fill && next.invert === previous.invert && next.source === previous.source) return node;
         return withInput(node, port, next);
       });
@@ -366,11 +427,7 @@ export const useEditor = create<Editor>((set, get) => {
       const cut = new Set(edges);
       const nodes = graph.nodes.filter((node) => !doomed.has(node.id)).map((node) => {
         if (!hasInputs(node)) return node;
-        return inputPorts(node).reduce((next, port) => {
-          const input = portInput(next, port);
-          return input.source && (doomed.has(input.source.nodeId) || cut.has(edgeKey(next.id, port))) ?
-            withInput(next, port, { ...input, source: null, invert: false }) : next;
-        }, node);
+        return disconnectInputs(node, (port, source) => doomed.has(source.nodeId) || cut.has(edgeKey(node.id, port)));
       });
       if (nodes.length !== graph.nodes.length || nodes.some((node, i) => node !== graph.nodes[i])) commit({ ...graph, nodes });
     },

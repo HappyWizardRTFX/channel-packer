@@ -13,16 +13,20 @@ import { useEditor } from '../state/store';
 import { NodeHeader } from './NodeHeader';
 import type { OneMinusFlow, PosterizeFlow, ShapeFlow, UvFlow } from './types';
 
-function TexturePorts({ source, acceptsRgb = false }: { source: Input['source']; acceptsRgb?: boolean }) {
+export function TextureInput({ source }: { source: Input['source'] }) {
   const nodes = useEditor((state) => state.graph.nodes);
-  const label = source ? sourceLabel(nodes, source) : acceptsRgb ? 'Connect RGB, RGBA or a channel' : 'Connect RGBA or a channel';
+  const label = source ? sourceLabel(nodes, source) : 'RGB, RGBA or a channel';
+  return <div className="input-row">
+    <Handle id="texture" type="target" position={Position.Left} title="Texture or mask"
+      className={'socket channel-RGBA' + (source ? '' : ' empty')} />
+    <span className="mono">Texture</span>
+    <span className="input-label ellipsis" title={label}>{label}</span>
+  </div>;
+}
+
+function TexturePorts({ source }: { source: Input['source'] }) {
   return <>
-    <div className="input-row">
-      <Handle id="texture" type="target" position={Position.Left} title="Texture or mask"
-        className={'socket channel-RGBA' + (source ? '' : ' empty')} />
-      <span className="mono">Texture</span>
-      <span className="input-label ellipsis" title={label}>{label}</span>
-    </div>
+    <TextureInput source={source} />
     <div className="spatial-sockets">
       {(['RGBA', ...channels] as const).map((socket) => <div key={socket} className="image-socket">
         {socket}<Handle id={socket} type="source" position={Position.Right} title={socket}
@@ -106,9 +110,20 @@ export function UvNode({ id, data: { node }, selected }: NodeProps<UvFlow>) {
         value={settings[key]} initial={defaultTransform[key]} min={slider[0]} max={slider[1]}
         valueMin={bounds[0]} valueMax={bounds[1]}
         onAdjust={(value, gesture) => patch(id, { op: 'transform', [key]: value }, gesture)} />)}
-      <ToggleField label="Clamp" checked={settings.clamp} initial={defaultTransform.clamp}
-        hint="Clear pixels outside the texture bounds. Off repeats the texture."
-        onToggle={(clamp) => patch(id, { op: 'transform', clamp })} />
+      <Resettable label="Edge mode" changed={settings.clamp || !settings.seamless}
+        onReset={() => patch(id, { op: 'transform', clamp: false, seamless: true })} className="spatial-setting">
+        <div className="spatial-field edge-mode" role="group" aria-label="Transform edges">
+          <span>Edges</span>
+          <button className="btn segment" aria-pressed={!settings.clamp && settings.seamless}
+            title="Repeat and blend opposite edges only when the size or rotation breaks the tile. Offsets alone stay exact."
+            onClick={() => patch(id, { op: 'transform', clamp: false, seamless: true })}>Seamless</button>
+          <button className="btn segment" aria-pressed={!settings.clamp && !settings.seamless}
+            title="Wrap the source on both axes with no extra edge blending."
+            onClick={() => patch(id, { op: 'transform', clamp: false, seamless: false })}>Repeat</button>
+          <button className="btn segment" aria-pressed={settings.clamp} title="Clear pixels outside the texture bounds."
+            onClick={() => patch(id, { op: 'transform', clamp: true, seamless: false })}>Clamp</button>
+        </div>
+      </Resettable>
     </> : <>
       <SliderField label="Twist" value={settings.twist} initial={defaultRadial.twist}
         min={defaultRadial.twist} max={radialTwistMax} valueMin={defaultRadial.twist} valueMax={radialTwistMax} suffix="%"
@@ -126,7 +141,7 @@ export function OneMinusNode({ id, data: { node }, selected }: NodeProps<OneMinu
   return <article data-node-tone={nodeCatalog.oneMinus.tone} className={'graph-node spatial-node' + (selected ? ' selected' : '')}>
     <NodeHeader id={id} title="One Minus" action="oneMinus"
       hint="Subtract each input from 1. Black turns white, white turns black, and 0.25 becomes 0.75." />
-    <TexturePorts source={source} acceptsRgb />
+    <TexturePorts source={source} />
     {(!source || source.channel === 'RGBA') && <ToggleField label="Invert alpha" checked={node.invertAlpha} initial={false}
       hint="Also invert transparency when the RGBA input is connected."
       onToggle={(value) => changeAlpha(id, value)} />}
